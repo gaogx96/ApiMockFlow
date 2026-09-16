@@ -104,11 +104,25 @@ const authCache = new Map<string, Record<string, string>>(); // origin -> { head
 const AUTH_SESSION_KEY = 'authHeadersByOrigin';
 const MAX_AUTH_ORIGINS = 30; // LRU 上限，控制内存/session 体积与隐私足迹
 
-// origin -> { headerName: cookieName }：抓包时若某认证头的值恰好等于某个 cookie 的值，
-// 记录这条「镜像」关系。用于同步登录态时用实时 cookie 值校正过期认证头
-// （如 shiro：Authorization 头与 shiroCookie 必须是同一 token，重新登录后 token 轮换需保持一致）。
-const authCookieLink = new Map<string, Record<string, string>>();
+// origin -> { headerName: { cookie, prefix } }：抓包时若某认证头的值「以某个 cookie 的值结尾」，
+// 记录这条「镜像」关系及其前缀。用于同步登录态时用实时 cookie 值校正过期认证头
+// （如 shiro：Authorization 头与 shiroCookie 是同一 token，重新登录后 token 轮换需保持一致）。
+// prefix 关键：常见写法是 `Authorization: Bearer <token>` 而 Cookie 里是【裸】token，
+// 二者并不「恰好相等」，只是【后缀相等】。旧版用全等匹配会漏掉这种，导致镜像永不建立、
+// 校正沦为空操作、轮换后仍塞旧 token（表现为「只同步了 Cookie，Authorization 没变」）。
+type AuthLink = { cookie: string; prefix: string };
+const authCookieLink = new Map<string, Record<string, AuthLink>>();
 const AUTH_LINK_SESSION_KEY = 'authCookieLinkByOrigin';
+
+// 兼容旧版持久化格式（headerName -> cookieName 纯字符串）：统一成 { cookie, prefix }
+function normalizeAuthLink(v: AuthLink | string): AuthLink {
+  return typeof v === 'string' ? { cookie: v, prefix: '' } : v;
+}
+function normalizeAuthLinks(rec: Record<string, AuthLink | string>): Record<string, AuthLink> {
+  const out: Record<string, AuthLink> = {};
+  for (const [k, v] of Object.entries(rec || {})) out[k] = normalizeAuthLink(v);
+  return out;
+}
 
 function isAuthHeader(name: string): boolean {
   const n = name.toLowerCase();
@@ -142,7 +156,7 @@ try {
     const savedLinks = res?.[AUTH_LINK_SESSION_KEY];
     if (savedLinks && typeof savedLinks === 'object') {
       for (const [origin, links] of Object.entries(savedLinks)) {
-        if (!authCookieLink.has(origin)) authCookieLink.set(origin, links as Record<string, string>);
+        if (!authCookieLink.has(origin)) authCookieLink.set(origin, normalizeAuthLinks(links as Record<string, AuthLink | string>));
       }
     }
     authCacheRestored = true;
@@ -201,9 +215,10 @@ const authHeaderListener = (details: chrome.webRequest.OnBeforeSendHeadersDetail
   }
   if (Object.keys(found).length === 0) return;
 
-  // 检测「认证头 ↔ cookie」镜像：某认证头的值恰好等于某个 cookie 的值时，记下该 cookie 名。
-  // 同步登录态时据此用实时 cookie 值校正过期 token（如 shiro：Authorization === shiroCookie）。
-  const foundLinks: Record<string, string> = {};
+  // 检测「认证头 ↔ cookie」镜像：某认证头的值【等于或以】某个 cookie 的值【结尾】时，
+  // 记下该 cookie 名与前缀。同步登录态时据此用「prefix + 实时 cookie 值」重建过期 token。
+  // 例：Authorization: "Bearer eyJ..."、Cookie 里 shiro=eyJ... → { cookie:'shiro', prefix:'Bearer ' }。
+  const foundLinks: Record<string, AuthLink> = {};
   if (cookieHeader) {
     const cookiePairs: Record<string, string> = {};
     for (const seg of cookieHeader.split(';')) {
@@ -212,7 +227,14 @@ const authHeaderListener = (details: chrome.webRequest.OnBeforeSendHeadersDetail
     }
     for (const [hn, hv] of Object.entries(found)) {
       for (const [cn, cv] of Object.entries(cookiePairs)) {
-        if (cv && cv === hv) { foundLinks[hn] = cn; break; }
+        // cookie 值需足够长，避免短值巧合成为无关认证头的后缀而误建镜像。
+        if (!cv || cv.length < 8 || !hv.endsWith(cv)) continue;
+        const prefix = hv.slice(0, hv.length - cv.length);
+        // 前缀只接受空串或「方案词 + 可选空格」（如 "Bearer "），排除偶然后缀匹配。
+        if (prefix === '' || /^[A-Za-z][\w.-]*\s?$/.test(prefix)) {
+          foundLinks[hn] = { cookie: cn, prefix };
+          break;
+        }
       }
     }
   }
@@ -289,7 +311,7 @@ function getAuthHeaders(url: string): Promise<Record<string, string>> {
 }
 
 // 读取某 origin 的「认证头 ↔ cookie」镜像关系（优先内存，miss 时查 session）
-function getAuthLinks(url: string): Promise<Record<string, string>> {
+function getAuthLinks(url: string): Promise<Record<string, AuthLink>> {
   let origin: string;
   try { origin = new URL(url).origin; } catch { return Promise.resolve({}); }
   if (authCookieLink.has(origin)) return Promise.resolve(authCookieLink.get(origin)!);
@@ -297,28 +319,29 @@ function getAuthLinks(url: string): Promise<Record<string, string>> {
     try {
       chrome.storage.session.get(AUTH_LINK_SESSION_KEY, (res) => {
         const all = res?.[AUTH_LINK_SESSION_KEY] || {};
-        r(all[origin] || {});
+        r(normalizeAuthLinks(all[origin] || {}));
       });
     } catch { r({}); }
   });
 }
 
 // 用实时 cookie 校正抓取到的认证头：若某认证头的值在抓包时镜像自某 cookie，
-// 而该 cookie 当前值已变化（重新登录后 token 轮换），则改用最新 cookie 值，
+// 而该 cookie 当前值已变化（重新登录后 token 轮换），则用「prefix + 最新 cookie 值」重建，
 // 避免认证头与 Cookie 不一致（如 Authorization != shiroCookie）导致同步后仍 401。
 function reconcileAuthWithCookies(
   auth: Record<string, string>,
-  links: Record<string, string>,
+  links: Record<string, AuthLink>,
   liveCookies: chrome.cookies.Cookie[],
 ): Record<string, string> {
   if (!links || Object.keys(links).length === 0) return auth;
   const live = new Map(liveCookies.map((c) => [c.name, c.value]));
   const out: Record<string, string> = { ...auth };
-  for (const [headerName, cookieName] of Object.entries(links)) {
-    const liveVal = live.get(cookieName);
-    if (liveVal && out[headerName] !== undefined && out[headerName] !== liveVal) {
-      out[headerName] = liveVal;
-    }
+  for (const [headerName, link] of Object.entries(links)) {
+    const { cookie, prefix } = normalizeAuthLink(link);
+    const liveVal = live.get(cookie);
+    if (liveVal === undefined || out[headerName] === undefined) continue;
+    const rebuilt = prefix + liveVal;
+    if (out[headerName] !== rebuilt) out[headerName] = rebuilt;
   }
   return out;
 }
@@ -797,7 +820,15 @@ chrome.runtime.onMessage.addListener((msg: any, _sender: any, sendResponse: any)
       const auth = await getAuthHeaders(url);
       const links = await getAuthLinks(url);
       const authHeaders = reconcileAuthWithCookies(auth, links, list);
-      sendResponse({ cookieStr, cookieCount, authHeaders });
+      // 标出「镜像已实时校正」的认证头：有镜像链路且所镜像的 cookie 当前实时存在，
+      // 则该头的值已随实时 Cookie 重建 → 可确信是当前登录态。UI 据此 + JWT exp 判断新鲜度，
+      // 避免把可能过期的抓包快照误报成「已同步」（其余快照头若非有效 JWT 则新鲜度未知）。
+      const liveNames = new Set(list.map(c => c.name));
+      const mirroredNames: string[] = [];
+      for (const [hn, link] of Object.entries(links)) {
+        if (authHeaders[hn] !== undefined && liveNames.has(normalizeAuthLink(link).cookie)) mirroredNames.push(hn);
+      }
+      sendResponse({ cookieStr, cookieCount, authHeaders, mirroredNames });
     })();
     return true;
   }

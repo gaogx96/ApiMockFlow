@@ -442,30 +442,58 @@ export default function ApiTester({ onCreateRule, prefillRequest, prefillName, o
         return;
       }
       applyHeaders(kv);
-      const parts: string[] = [];
-      if (resp.cookieCount) parts.push(`${resp.cookieCount} 个 Cookie`);
       const authCount = Object.keys(authHeaders).length;
-      if (authCount) parts.push(`${authCount} 个认证头`);
-      const base = parts.length ? `已同步 ${parts.join('、')}` : '已同步登录态';
 
       // 只同步到 Cookie、没抓到认证头：明确告知，避免误以为 Authorization 已同步。
       // （SW 刚被唤醒/该系统尚未发起过带 token 的请求时会这样；仅用 Cookie 鉴权则可忽略。）
       if (authCount === 0) {
-        showToast(`${base}；未捕获到该站点认证头——若该系统用 Authorization/Token 鉴权，请先在浏览器里对其发起一次带 token 的请求再同步（仅用 Cookie 鉴权可忽略）`, 'warning', 6000);
+        showToast(`已同步 ${resp.cookieCount || 0} 个 Cookie；未捕获到该站点认证头——若该系统用 Authorization/Token 鉴权，请先在浏览器里对其发起一次带 token 的请求再同步（仅用 Cookie 鉴权可忽略）`, 'warning', 6000);
         return;
       }
 
-      // JWT 过期提醒：取所有认证头里最早的 exp
-      let soonestExp: number | null = null;
-      for (const v of Object.values(authHeaders)) {
+      // 逐个认证头判新鲜度，避免误报「已同步」：
+      // - 过期 JWT → 最强信号，需重新登录（最高优先级）
+      // - 可确信当前：镜像已随实时 Cookie 校正，或是未过期 JWT（时间受限、可自证有效）
+      // - 未知：既非镜像、又非 JWT 的不透明 token → 仅来自上次抓包快照，新鲜度无法确认
+      const now = Date.now();
+      const mirroredSet = new Set<string>(resp.mirroredNames || []);
+      let expiredSoonest: number | null = null; // 已过期里最早的 exp
+      let validSoonest: number | null = null;   // 可确信头里最近的未来 exp
+      let confidentCount = 0;
+      let unknownCount = 0;
+      for (const [name, v] of Object.entries(authHeaders)) {
         const exp = parseJwtExpiry(v);
-        if (exp !== null && (soonestExp === null || exp < soonestExp)) soonestExp = exp;
+        if (exp !== null && exp - now <= 0) {
+          if (expiredSoonest === null || exp < expiredSoonest) expiredSoonest = exp;
+          continue;
+        }
+        if (mirroredSet.has(name) || exp !== null) {
+          confidentCount++;
+          if (exp !== null && (validSoonest === null || exp < validSoonest)) validSoonest = exp;
+        } else {
+          unknownCount++;
+        }
       }
-      if (soonestExp !== null) {
-        const remain = soonestExp - Date.now();
-        if (remain <= 0) {
-          showToast(`${base}，但 Token 已过期（${humanizeDuration(remain)}前）——请在浏览器重新登录后再同步`, 'warning', 6000);
-        } else if (remain < 10 * 60 * 1000) {
+
+      // 「已同步」只统计 Cookie（实时）+ 可确信当前的认证头；过期/未知的另行如实提示。
+      const okParts: string[] = [];
+      if (resp.cookieCount) okParts.push(`${resp.cookieCount} 个 Cookie`);
+      if (confidentCount) okParts.push(`${confidentCount} 个认证头`);
+      const base = okParts.length ? `已同步 ${okParts.join('、')}` : '已同步登录态';
+
+      if (expiredSoonest !== null) {
+        showToast(`${base}，但有认证头 Token 已过期（${humanizeDuration(expiredSoonest - now)}前）——请在浏览器重新登录后再同步`, 'warning', 6000);
+        return;
+      }
+      if (unknownCount > 0) {
+        const head = okParts.length ? base : '已写入登录态';
+        showToast(`${head}；另有 ${unknownCount} 个认证头取自上次抓包、无法确认是否最新——若已重新登录，请在该站点重发一次请求再同步`, 'warning', 6000);
+        return;
+      }
+      // 全部可确信当前：按最近 JWT 有效期给成功/临期提示
+      if (validSoonest !== null) {
+        const remain = validSoonest - now;
+        if (remain < 10 * 60 * 1000) {
           showToast(`${base}；Token 将在 ${humanizeDuration(remain)}后过期`, 'warning', 5000);
         } else {
           showToast(`${base}；Token 有效期约剩 ${humanizeDuration(remain)}`, 'success', 4000);
