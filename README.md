@@ -117,11 +117,17 @@ src/
 - 安全 Header 保护：CSP、HSTS、Set-Cookie 等不可被规则移除
 - 导入校验：规则数量限制、字段校验、injectScript 自动剥离
 - 响应体口径：拦截日志单条 body 完整保留（10MB 上限），单条日志投递上限 16MB、日志总量 32MB（超限从最旧整条淘汰，绝不截断单条 body）；API 测试响应展示 100KB 截断，已保存请求的响应持久化 2MB 上限（超限只存截断标记）
-- 生产构建：esbuild 压缩、sourcemap 关闭、console 已清理
+- 生产构建：主包 esbuild 压缩、sourcemap 关闭、console 已清理；`interceptor.js` 为独立构建，刻意保留未压缩（`minify: false`），以便与冻结基准 `interceptor.golden.js` 逐行 diff
 
 ---
 
 ## 更新日志
+
+### v1.8.2
+- **安全：修复 `APII_TAKEOVER` 页面可伪造的静默自杀开关**。`world:MAIN` 迁移后新增的跨世界接管握手原先仅按 `INSTANCE_ID` 排除自身广播，页面一行 `window.postMessage({type:'APII_TAKEOVER',...})` 即可诱导内容脚本自我拆除（摘监听/定时器、`superseded=true`），致规则永久冻结、日志静默断流且零信号。`onTakeover` 入口加 `if (extAlive()) return;`——活扩展上下文绝不让位，仅 `chrome.runtime` 已失效的孤儿才让位（重载修复链路保留），判据读接收方自身 `chrome.runtime.id`，页面无法伪造
+- **文档口径校正**：README 认证头如实表述「默认全站监听 XHR、可勾选白名单收窄」（此前误称「默认不再全站监听」）；「esbuild 压缩」区分主包与 `interceptor.js`（后者 `minify:false` 以便与 golden 逐行 diff）；SECURITY_AUDIT 更新审计范围并补 world:MAIN / TAKEOVER / IndexedDB 三个新面
+- **测试**：新增 `logStore` IndexedDB 行为单测（淘汰/meta 一致性/clearScope/迁移幂等），共 207 用例
+- 新增 `ROADMAP.md` 记录长期搁置项（F6 纯置换注入、F7 interceptor 类型检查）与优化评估准则
 
 ### v1.8.1
 - **修复同步登录态：shiro 式镜像认证头不刷新**。镜像链路检测原先只做「值全等」匹配，漏掉 `Authorization: Bearer <token>`（带方案前缀）而 Cookie 存裸 token 的**后缀镜像**，导致链路永不建立、token 轮换后仍塞旧值（只有 Cookie 实时刷新）。改为「后缀相等 + 记录前缀」，校正时用 `前缀 + 实时 Cookie 值` 重建认证头
@@ -132,7 +138,7 @@ src/
 - **拦截日志迁 IndexedDB + 分片**：单条 body 完整保留（10MB），投递上限 16MB、总量 32MB，消除逐条 re-stringify 开销
 - **API 测试器拆分 + 懒加载**：抽出纯函数/无状态组件到同级模块，`React.lazy` 拆出独立 chunk，弹窗首开更快
 - **新增 HAR 导入**：多 entries 走既有多请求导入流程
-- 认证头抓取默认不再全站监听；引擎收敛为单一 TS 源并加漂移守卫测试（199 用例）
+- 认证头抓取默认全站监听 XHR，可在白名单勾选域名收窄监听范围与 SW 唤醒频率；引擎收敛为单一 TS 源并加漂移守卫测试（199 用例）
 - 文档口径同步、injectScript 明示「以页面自身权限执行」
 
 ### v1.7.0

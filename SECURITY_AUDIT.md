@@ -3,8 +3,9 @@
 > 项目: ApiMockFlow (API 拦截、Mock 与测试浏览器插件)
 > 技术栈: React 19 + TypeScript + Vite + Manifest V3 + TailwindCSS
 > 审计日期: **2026-09-08**（全量重审，取代 2026-06-06 旧版）
-> 审计范围: `public/manifest.json`、`src/background/index.ts`、`public/interceptor.js`、`src/content/index.ts`、`src/popup/**`、`src/shared/**`
+> 审计范围: `public/manifest.json`、`src/background/index.ts`、拦截器运行时源 `src/interceptor/index.js` + 引擎源 `src/engine/engine.ts`（构建期打入产物 `dist/interceptor.js`，`minify:false`，与冻结基准 `src/__tests__/fixtures/interceptor.golden.js` 漂移比对）、`src/content/index.ts`、`src/popup/**`、`src/shared/**`
 > 方法: 按子系统（后台+清单 / MAIN-world 拦截器 / React 弹窗前端）分头核对**当前代码**，行号均实际打开文件确认。
+> 注: 本文正文行号系 2026-09-08 快照，此后引擎收敛与 world:MAIN/IDB 改造已使部分行号漂移；最新处理见下方「复评后处理（2026-09-12）」。
 
 > ⚠️ 说明：本版是对当前构建的重新审计。上一版（2026-06-06）中多条"高危"在此次核查中已不成立——`postMessage` 已有 `e.source===window` 校验、SSRF 内网拦截已实现、`__API__` 调试对象已移除、原生 `confirm()` 已换自定义弹窗、定时轮询已改事件驱动、CSP 已配置、导入校验已加固。这些不再列为待修，详见文末「已做对 / 已缓解」。
 
@@ -29,6 +30,19 @@
 | #6 DNS rebinding | ℹ️ 浏览器 fetch 不暴露解析 IP，字面量校验无法根治；#1 的重定向管控已缩小窗口 |
 
 ---
+
+## ✅ 复评后处理（2026-09-12）
+
+外部对 v1.8.0 的逐条复评（含 golden 与 `git show b9bc5aa` 逐字比对、实跑测试）确认本轮优化质量，并点出以下项。均已在 v1.8.1 代码上核实处理，覆盖 09-08 之后新增的三个攻击面/子系统：
+
+| 条目 | 状态 | 说明 |
+|---|---|---|
+| **TAKEOVER 页面可伪造的静默自杀开关** | ✅ 已修 | `world:MAIN` 迁移后新增的 `APII_TAKEOVER` 跨世界握手（`content/index.ts`）原先仅按 `INSTANCE_ID` 排除自身广播。因 `window.postMessage` 对同窗口页面脚本 `e.source===window` 同样成立，页面一行 `postMessage({type:'APII_TAKEOVER',id:'x'})` 即可诱导内容脚本自我拆除（摘监听/定时器、`superseded=true`），致规则永久冻结、日志静默断流且**零信号**（`superseded` 后 `killBadge` 连 `active:false` 都不发，拦截器看似仍工作）。**修复**：`onTakeover` 入口加 `if (extAlive()) return;`——活扩展上下文绝不让位，仅 `chrome.runtime` 已失效的孤儿才让位（重载修复链路保留）。该判据读接收方自身 `chrome.runtime.id`，**页面无法伪造**（共享密钥方案无效，因拦截器在 MAIN world 可读）。这也回应了正文信息类观察中「postMessage 通道可被页面伪造」的残留面。 |
+| **world:MAIN 声明式注入** | ℹ️ 现状 | manifest 第二条 `content_script`（`world:"MAIN"`, `document_start`）+ background `executeScript` 兜底，恢复严格 CSP 站点拦截；与既有 `<script>` 注入并存（`__APII_INIT` 幂等）。运行时层未改动，产物 `interceptor.js` 保持 51.51 kB。`<script>` 注入 + `web_accessible_resources` 的纯置换收敛（缩指纹面，见正文信息类观察）列为后续迭代。 |
+| **拦截日志迁 IndexedDB** | ℹ️ 现状 + 补测 | `logStore.ts` 取代 `chrome.storage.local` 单键数组「全量读改写」：按 `seq` 自增追加（O(1)），`add` 与 `meta.put` 同事务→计数原子不漂移；调用方经 `logWriteQueue` 串行化（单写者）；弹窗刷新用 `interceptLogRev` 递增计数 + `400ms` leading/trailing 节流避免 `onChanged` 洪流。上限（200 条 / 32MB）与单条 body 完整保留（不截断）不变。本轮补 `src/__tests__/logStore.test.ts` 覆盖淘汰/meta 一致性/`clearScope`/迁移幂等。 |
+| **认证头「默认不全站监听」文档口径** | ✅ 已对齐 | README 曾表述「默认不再全站监听」与代码不符——`buildFilterUrls([])` 空白名单仍返回 `['<all_urls>']`，默认运行时监听范围未变（本轮真改的是白名单录入方式）。已改 README 为如实表述「默认全站监听、可勾选白名单收窄」。运行时逻辑不动。与本文正文信息类观察「认证头默认全站静默采集」口径一致（该观察本就如实、未虚报）。 |
+
+
 
 ## 严重度汇总
 

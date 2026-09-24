@@ -96,9 +96,15 @@ window.addEventListener('message', onWinMessage);
 // 接管握手：新实例启动即广播 APII_TAKEOVER（见文件末尾）。本监听器让【更新的实例注入后】的旧实例噤声让位——
 // 主要针对扩展重载后遗留在另一个隔离世界的孤儿（teardown 够不到它）：收到他人 TAKEOVER 即清掉自身定时器/监听器/
 // 角标并置 superseded，从此不再向拦截器发 active:false，把控制权干净让给新实例。忽略自己的广播（按 INSTANCE_ID）。
+// 安全：APII_TAKEOVER 走 window.postMessage，页面脚本也能发（且 e.source===window 对页面自发消息同样成立），
+// 若无下面的 extAlive() 守卫，页面一行 postMessage 即可诱导本桥接自我拆除——监听/定时器全摘、superseded=true 后
+// killBadge 连 active:false 都不发，于是拦截器看似仍在跑、规则却永久冻结、日志静默断流，用户零信号。故加判据：
+// 只有「chrome.runtime 已失效的孤儿」才该让位，而这正是 extAlive() 测的东西；本实例仍是活的扩展上下文就绝不让位。
+// 该判据不可被页面伪造——页面无法让接收方的 chrome.runtime.id 消失（共享密钥方案无效，因 interceptor 在 MAIN world 可读）。
 function onTakeover(e: MessageEvent) {
   if (e.source !== window || !e.data || e.data.type !== 'APII_TAKEOVER') return;
   if (e.data.id === INSTANCE_ID) return; // 自己的广播，忽略
+  if (extAlive()) return; // 本实例仍是活的扩展上下文 → 绝不让位（挡页面伪造）；只有失效孤儿才继续往下噤声让位。
   superseded = true;
   contextDead = true; // 停止本实例后续 syncAll
   try { window.removeEventListener('message', onWinMessage); } catch (_) { }
