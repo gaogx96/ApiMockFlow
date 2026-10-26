@@ -1,5 +1,6 @@
 // ===== ApiMockFlow Background Service Worker =====
 import { appendLog, getAllLogs, countLogs, clearAll, clearScope, migrateFromStorageOnce } from './logStore';
+import { isAuthFresh as isAuthFreshShared } from '../shared/auth-freshness';
 
 console.log('[ApiMockFlow] Background worker started');
 
@@ -100,9 +101,17 @@ function storageSetMany(values: Record<string, unknown>): Promise<void> {
 // 敏感信息只存内存 + chrome.storage.session（内存级，不落磁盘，浏览器关闭即清）。
 
 const AUTH_NAME_RE = /token|auth|session|credential|api[-_]?key/i;
-const authCache = new Map<string, Record<string, string>>(); // origin -> { headerName: value }
+// origin -> { headerName: { value, at } }：at 为抓包时间戳（ms），用于判定认证头新鲜度。
+// 值形状从「纯字符串」升级为「{value, at}」：旧 session 数据（纯字符串）经 normalizeAuthEntry 兼容，
+// at 未知（记 0）→ 视为陈旧。无时间戳时无法区分「刚抓的」与「几天前抓的」，正是
+// 「同步旧 token 导致后端踢会话」死循环的根因之一。
+type AuthEntry = { value: string; at: number };
+const authCache = new Map<string, Record<string, AuthEntry>>();
 const AUTH_SESSION_KEY = 'authHeadersByOrigin';
 const MAX_AUTH_ORIGINS = 30; // LRU 上限，控制内存/session 体积与隐私足迹
+
+// 认证头新鲜度判定复用 shared/auth-freshness.ts 的纯函数（便于单测），此处仅作本地别名。
+const isAuthFresh = isAuthFreshShared;
 
 // origin -> { headerName: { cookie, prefix } }：抓包时若某认证头的值「以某个 cookie 的值结尾」，
 // 记录这条「镜像」关系及其前缀。用于同步登录态时用实时 cookie 值校正过期认证头
@@ -113,6 +122,24 @@ const MAX_AUTH_ORIGINS = 30; // LRU 上限，控制内存/session 体积与隐�
 type AuthLink = { cookie: string; prefix: string };
 const authCookieLink = new Map<string, Record<string, AuthLink>>();
 const AUTH_LINK_SESSION_KEY = 'authCookieLinkByOrigin';
+
+// 兼容旧版持久化格式（headerName -> 纯字符串）：统一成 {value, at}；旧值无时间戳→at=0（视为陈旧）。
+function normalizeAuthEntry(v: AuthEntry | string | undefined): AuthEntry | null {
+  if (v === undefined || v === null) return null;
+  if (typeof v === 'string') return { value: v, at: 0 };
+  if (typeof v === 'object' && typeof (v as AuthEntry).value === 'string') {
+    return { value: (v as AuthEntry).value, at: typeof (v as AuthEntry).at === 'number' ? (v as AuthEntry).at : 0 };
+  }
+  return null;
+}
+function normalizeAuthEntries(rec: Record<string, AuthEntry | string>): Record<string, AuthEntry> {
+  const out: Record<string, AuthEntry> = {};
+  for (const [k, v] of Object.entries(rec || {})) {
+    const e = normalizeAuthEntry(v);
+    if (e) out[k] = e;
+  }
+  return out;
+}
 
 // 兼容旧版持久化格式（headerName -> cookieName 纯字符串）：统一成 { cookie, prefix }
 function normalizeAuthLink(v: AuthLink | string): AuthLink {
@@ -150,7 +177,7 @@ try {
     if (saved && typeof saved === 'object') {
       // 不覆盖恢复前已抓到的更新（更新的值更可信）
       for (const [origin, headers] of Object.entries(saved)) {
-        if (!authCache.has(origin)) authCache.set(origin, headers as Record<string, string>);
+        if (!authCache.has(origin)) authCache.set(origin, normalizeAuthEntries(headers as Record<string, AuthEntry | string>));
       }
     }
     const savedLinks = res?.[AUTH_LINK_SESSION_KEY];
@@ -240,11 +267,19 @@ const authHeaderListener = (details: chrome.webRequest.OnBeforeSendHeadersDetail
   }
 
   const prev = authCache.get(origin) || {};
-  const merged = { ...prev, ...found };
+  // 只为「值发生变化」的头刷新时间戳：同一 token 反复出现不应不断续期，
+  // 否则一个早已失效但页面还在偶尔发的旧 token 会被误判为「新鲜」。
+  const nowAt = Date.now();
+  const merged: Record<string, AuthEntry> = { ...prev };
+  let changed = false;
+  for (const [hn, val] of Object.entries(found)) {
+    const cur = prev[hn];
+    if (!cur || cur.value !== val) { merged[hn] = { value: val, at: nowAt }; changed = true; }
+  }
   const prevLinks = authCookieLink.get(origin) || {};
   const mergedLinks = { ...prevLinks, ...foundLinks };
   // 仅在发生变化时写 session，避免每个请求都写入
-  if (JSON.stringify(prev) !== JSON.stringify(merged)
+  if (changed
     || JSON.stringify(prevLinks) !== JSON.stringify(mergedLinks)) {
     authCache.delete(origin);          // 重新插入到末尾（LRU：最近使用）
     authCache.set(origin, merged);
@@ -295,8 +330,9 @@ chrome.storage.onChanged.addListener((changes, area) => {
   }
 });
 
-// 读取某 URL 对应 origin 的认证头缓存（优先内存，miss 时查 session）
-function getAuthHeaders(url: string): Promise<Record<string, string>> {
+// 读取某 URL 对应 origin 的认证头缓存（优先内存，miss 时查 session）。
+// 返回带抓包时间的条目；调用方据 at 判定新鲜度（是否写入请求头）。
+function getAuthEntries(url: string): Promise<Record<string, AuthEntry>> {
   let origin: string;
   try { origin = new URL(url).origin; } catch { return Promise.resolve({}); }
   if (authCache.has(origin)) return Promise.resolve(authCache.get(origin)!);
@@ -304,7 +340,7 @@ function getAuthHeaders(url: string): Promise<Record<string, string>> {
     try {
       chrome.storage.session.get(AUTH_SESSION_KEY, (res) => {
         const all = res?.[AUTH_SESSION_KEY] || {};
-        r(all[origin] || {});
+        r(normalizeAuthEntries(all[origin] || {}));
       });
     } catch { r({}); }
   });
@@ -345,6 +381,10 @@ function reconcileAuthWithCookies(
   }
   return out;
 }
+
+// 判定一个认证头是否「可确信新鲜」——见 shared/auth-freshness.ts。
+// 关键：陈旧头若照发，会把已失效 token 送去后端，可能触发会话失效/防重放踢人——
+// 这正是「同步登录态后浏览器 session 过期」死循环的根因。宁可少写一个头，也不发毒头。
 
 // 常见「二级公共后缀」关键词：当倒数第二段是这些、且顶级域是 2 字母国家码时，
 // 注册域应取三段（如 example.com.cn / example.co.uk / example.com.br / example.co.in）。
@@ -741,8 +781,17 @@ chrome.runtime.onMessage.addListener((msg: any, _sender: any, sendResponse: any)
       // 若认证头镜像自某 cookie（如 shiro token），用实时 cookie 值校正，避免过期 token 与 Cookie 不一致导致 401。
       if (refreshCookie) {
         try {
-          const auth = await getAuthHeaders(url);
+          const entries = await getAuthEntries(url);
           const links = await getAuthLinks(url);
+          const now = Date.now();
+          const liveNames = new Set(liveCookies.map(c => c.name));
+          // 只把「可确信新鲜」的条目交给校正逻辑；陈旧快照不写入请求头，
+          // 避免把失效 token 发给后端触发会话失效（见 isAuthFresh 注释）。
+          const freshEntries: Record<string, AuthEntry> = {};
+          for (const [name, entry] of Object.entries(entries)) {
+            if (isAuthFresh(name, entry, links, liveNames, now)) freshEntries[name] = entry;
+          }
+          const auth = Object.fromEntries(Object.entries(freshEntries).map(([k, e]) => [k, e.value]));
           const reconciled = reconcileAuthWithCookies(auth, links, liveCookies);
           for (const [k, v] of Object.entries(reconciled)) if (v) hdrs.set(k, v);
         } catch (_) { /* ignore */ }
@@ -803,6 +852,25 @@ chrome.runtime.onMessage.addListener((msg: any, _sender: any, sendResponse: any)
     return true;
   }
 
+  // ---- API Tester: 清空认证头缓存（免重启浏览器即可丢弃陈旧快照） ----
+  // 场景：抓包得到的旧 token 一直被同步进请求头，触发后端会话失效/踢人死循环时，
+  // 用户可一键清空，让下一次「同步登录态」只取浏览器实时 Cookie 与之后新抓到的头。
+  if (t === 'CLEAR_AUTH_CACHE') {
+    const rawUrl = (msg.payload?.url || '') as string;
+    let origin: string | null = null;
+    try { origin = rawUrl ? new URL(rawUrl).origin : null; } catch { origin = null; }
+    if (origin) {
+      authCache.delete(origin);
+      authCookieLink.delete(origin);
+    } else {
+      authCache.clear();
+      authCookieLink.clear();
+    }
+    persistAuthCache();
+    sendResponse({ success: true });
+    return true;
+  }
+
   // ---- API Tester: fetch full login state (cookies + captured auth headers) ----
   if (t === 'GET_LOGIN_STATE') {
     const url = (msg.payload?.url || '') as string;
@@ -817,18 +885,26 @@ chrome.runtime.onMessage.addListener((msg: any, _sender: any, sendResponse: any)
       } catch (_) { /* cookies permission may be missing */ }
       const cookieStr = list.map(c => `${c.name}=${c.value}`).join('; ');
       const cookieCount = list.length;
-      const auth = await getAuthHeaders(url);
+      const entries = await getAuthEntries(url);
       const links = await getAuthLinks(url);
-      const authHeaders = reconcileAuthWithCookies(auth, links, list);
-      // 标出「镜像已实时校正」的认证头：有镜像链路且所镜像的 cookie 当前实时存在，
-      // 则该头的值已随实时 Cookie 重建 → 可确信是当前登录态。UI 据此 + JWT exp 判断新鲜度，
-      // 避免把可能过期的抓包快照误报成「已同步」（其余快照头若非有效 JWT 则新鲜度未知）。
+      const now = Date.now();
       const liveNames = new Set(list.map(c => c.name));
+      // 只取「可确信新鲜」的认证头；陈旧快照不写入请求头（防旧 token 撞后端踢会话），
+      // 其名字/时间单独回传给 UI 以便如实提示。
+      const freshValues: Record<string, string> = {};
+      const staleHeaders: { name: string; at: number; value: string }[] = [];
+      for (const [name, entry] of Object.entries(entries)) {
+        if (isAuthFresh(name, entry, links, liveNames, now)) freshValues[name] = entry.value;
+        else staleHeaders.push({ name, at: entry.at, value: entry.value });
+      }
+      // 用实时 Cookie 校正镜像头（shiro 式：Authorization: Bearer <token> ↔ Cookie 裸 token），
+      // 保证下发的是「前缀 + 当前实时 Cookie 值」，而非抓包时的旧值。
+      const authHeaders = reconcileAuthWithCookies(freshValues, links, list);
       const mirroredNames: string[] = [];
       for (const [hn, link] of Object.entries(links)) {
         if (authHeaders[hn] !== undefined && liveNames.has(normalizeAuthLink(link).cookie)) mirroredNames.push(hn);
       }
-      sendResponse({ cookieStr, cookieCount, authHeaders, mirroredNames });
+      sendResponse({ cookieStr, cookieCount, authHeaders, mirroredNames, staleHeaders });
     })();
     return true;
   }

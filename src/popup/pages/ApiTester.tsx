@@ -28,6 +28,26 @@ import { Diagnostic } from './ApiTester.parts';
 const TABS_KEY = 'apiTesterTabs';
 const SAVED_GROUPS_KEY = 'apiSavedGroups';
 
+// 「移动到分组」行内所有控件共用的盒模型：胶囊按钮、输入框、确定按钮一律套这一份。
+// 之前用 Tailwind 类 + 零散内联样式拼高度，各控件算出来的盒子不一致（padding 与 line-height
+// 的基线不同），items-center 居中后输入框仍显偏上。这里把决定高度的属性全部显式写死，
+// 不再依赖类名推断，任何控件的盒高都完全一致（20px）。
+const MOVE_CHIP_BOX: React.CSSProperties = {
+  boxSizing: 'border-box',
+  height: 20,
+  lineHeight: '18px',
+  padding: '0 8px',
+  fontSize: 10,
+  display: 'inline-flex',
+  alignItems: 'center',
+  justifyContent: 'center',
+  whiteSpace: 'nowrap',
+  border: '1px solid var(--border)',
+  borderRadius: 9999,
+  margin: 0,
+  verticalAlign: 'middle',
+};
+
 interface Props {
   onCreateRule?: (prefill: { url: string; method: string }) => void;
   prefillRequest?: ApiRequest | null;
@@ -84,8 +104,22 @@ export default function ApiTester({ onCreateRule, prefillRequest, prefillName, o
   // 已保存列表：分组筛选（'all' | group.id | 'ungrouped'）与正在“移动到分组”的条目 id
   const [savedFilter, setSavedFilter] = useState<string>('all');
   const [movingItemId, setMovingItemId] = useState<string | null>(null);
+  // 「移动到分组」面板内就地新建分组：正在输入的组名与该条目的 id
+  const [newGroupName, setNewGroupName] = useState('');
+  const [creatingGroupFor, setCreatingGroupFor] = useState<string | null>(null);
 
   useEffect(() => { loadHistory(); loadSaved(); loadSavedGroups(); }, []);
+
+  // 激活标签滚入可视区：标签多到需要横向滚动时，新建/切换/载入请求后自动把当前标签
+  // 滑到可见位置，避免新标签开在屏幕外、必须手动拖滚动条才能找到。
+  // 用 block:'nearest' 只动横向容器，不牵动页面纵向滚动；rAF 等一帧，保证新标签已渲染。
+  useEffect(() => {
+    const raf = requestAnimationFrame(() => {
+      const el = tabScrollRef.current?.querySelector<HTMLElement>(`[data-tab-idx="${activeIdx}"]`);
+      el?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [activeIdx, tabs.length]);
 
   // 水合：挂载时读取持久化的标签快照（草稿+响应），恢复时清掉瞬态/一次性字段。
   // 本页每次导航都会重挂载，prefill(日志「重放/到调试」)必与本异步回调竞态：
@@ -327,6 +361,19 @@ export default function ApiTester({ onCreateRule, prefillRequest, prefillName, o
     });
   }
 
+  // 「移动到分组」面板里直接新建分组并移入：新建组 + 重新归属一步完成。
+  // 注意 createSavedGroup 内部用 savedGroups 闭包，随后 reassign 走 storage 回调链，
+  // 两者互不依赖，顺序安全（分组写 local、请求归属另读改写 savedRequests）。
+  function createGroupAndMove(reqId: string, name: string) {
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    const id = createSavedGroup(trimmed);
+    reassignSavedGroup(reqId, id);
+    setCreatingGroupFor(null);
+    setNewGroupName('');
+    setMovingItemId(null);
+  }
+
   async function deleteSavedGroup(id: string) {
     const g = savedGroups.find((x) => x.id === id);
     if (!g) return;
@@ -421,6 +468,27 @@ export default function ApiTester({ onCreateRule, prefillRequest, prefillName, o
     updateTab('headers', h);
   }
 
+  // 清空后台缓存的认证头快照（免重启浏览器脱困：旧 token 反复触发后端踢会话时用）。
+  function clearAuthCache() {
+    chrome.runtime.sendMessage({ type: 'CLEAR_AUTH_CACHE', payload: { url: tab.url.trim() } }, (resp) => {
+      if (chrome.runtime.lastError || !resp?.success) {
+        showToast('清空失败：' + (chrome.runtime.lastError?.message || '未知错误'), 'error');
+        return;
+      }
+      showToast('已清空该站点缓存的认证头快照——下次「同步登录态」只取浏览器实时 Cookie 与新抓到的头', 'success', 5000);
+    });
+  }
+
+  // 从请求头里摘除与陈旧缓存「同名同值」的条目（值也匹配才删，避免误删用户手填的新 token）。
+  function dropStaleHeaders(stale: { name: string; value: string }[]) {
+    const h = tab.headers.filter(([k, v]) => {
+      const hit = stale.find(s => s.name.toLowerCase() === (k || '').trim().toLowerCase());
+      return !(hit && hit.value === v);
+    });
+    if (h.length === 0) h.push(['', '']);
+    updateTab('headers', h);
+  }
+
   // Pull current login state (browser cookies + captured auth headers) into the request.
   function syncLoginState() {
     const url = tab.url.trim();
@@ -434,60 +502,49 @@ export default function ApiTester({ onCreateRule, prefillRequest, prefillName, o
       if (chrome.runtime.lastError) { showToast('通信错误: ' + chrome.runtime.lastError.message, 'error'); return; }
       if (!resp || resp.error) { showToast(resp?.error || '读取登录态失败', 'error'); return; }
       const authHeaders: Record<string, string> = resp.authHeaders || {};
+      // 后台已过滤：staleHeaders 是「抓包超时/无时间戳」的陈旧认证头，未随本次同步下发。
+      const stale: { name: string; at: number; value: string }[] = Array.isArray(resp.staleHeaders) ? resp.staleHeaders : [];
       const kv: Record<string, string> = {};
       if (resp.cookieStr) kv['Cookie'] = resp.cookieStr;
       Object.assign(kv, authHeaders);
-      if (Object.keys(kv).length === 0) {
+      if (Object.keys(kv).length === 0 && stale.length === 0) {
         showToast('未获取到登录态：请先在浏览器登录并操作过该系统（触发过带 token 的请求）', 'warning');
         return;
       }
       applyHeaders(kv);
+      // 摘掉请求头里与陈旧缓存「同名同值」的旧认证头：只跳过不更新的话，标签里残留的
+      // 旧 token 仍会随请求发出，死循环照旧。仅名字和值都匹配才摘，不会误删用户自己填的新 token。
+      if (stale.length > 0) dropStaleHeaders(stale);
       const authCount = Object.keys(authHeaders).length;
 
       // 只同步到 Cookie、没抓到认证头：明确告知，避免误以为 Authorization 已同步。
       // （SW 刚被唤醒/该系统尚未发起过带 token 的请求时会这样；仅用 Cookie 鉴权则可忽略。）
       if (authCount === 0) {
-        showToast(`已同步 ${resp.cookieCount || 0} 个 Cookie；未捕获到该站点认证头——若该系统用 Authorization/Token 鉴权，请先在浏览器里对其发起一次带 token 的请求再同步（仅用 Cookie 鉴权可忽略）`, 'warning', 6000);
+        const stalePart = stale.length > 0
+          ? `；另有 ${stale.length} 个认证头已陈旧（${stale.map(s => s.name).join('、')}），已跳过并从请求头移除，避免用旧 token 撞后端`
+          : '';
+        showToast(`已同步 ${resp.cookieCount || 0} 个 Cookie；未捕获到新鲜认证头——若该系统用 Authorization/Token 鉴权，请先在浏览器里对其发起一次带 token 的请求再同步（仅用 Cookie 鉴权可忽略）${stalePart}`, 'warning', 7000);
         return;
       }
 
-      // 逐个认证头判新鲜度，避免误报「已同步」：
-      // - 过期 JWT → 最强信号，需重新登录（最高优先级）
-      // - 可确信当前：镜像已随实时 Cookie 校正，或是未过期 JWT（时间受限、可自证有效）
-      // - 未知：既非镜像、又非 JWT 的不透明 token → 仅来自上次抓包快照，新鲜度无法确认
+      // 后台已按新鲜度过滤（镜像校正 / 未过期 JWT / 10 分钟内抓包），此处只需在
+      // 剩余头里挑出「带 JWT 有效期」的做临期提示。
       const now = Date.now();
-      const mirroredSet = new Set<string>(resp.mirroredNames || []);
-      let expiredSoonest: number | null = null; // 已过期里最早的 exp
       let validSoonest: number | null = null;   // 可确信头里最近的未来 exp
-      let confidentCount = 0;
-      let unknownCount = 0;
-      for (const [name, v] of Object.entries(authHeaders)) {
+      const confidentCount = Object.keys(authHeaders).length;
+      for (const v of Object.values(authHeaders)) {
         const exp = parseJwtExpiry(v);
-        if (exp !== null && exp - now <= 0) {
-          if (expiredSoonest === null || exp < expiredSoonest) expiredSoonest = exp;
-          continue;
-        }
-        if (mirroredSet.has(name) || exp !== null) {
-          confidentCount++;
-          if (exp !== null && (validSoonest === null || exp < validSoonest)) validSoonest = exp;
-        } else {
-          unknownCount++;
-        }
+        if (exp !== null && exp - now > 0 && (validSoonest === null || exp < validSoonest)) validSoonest = exp;
       }
 
-      // 「已同步」只统计 Cookie（实时）+ 可确信当前的认证头；过期/未知的另行如实提示。
+      // 「已同步」只统计 Cookie（实时）+ 已下发的新鲜认证头；陈旧头另行如实提示。
       const okParts: string[] = [];
       if (resp.cookieCount) okParts.push(`${resp.cookieCount} 个 Cookie`);
       if (confidentCount) okParts.push(`${confidentCount} 个认证头`);
       const base = okParts.length ? `已同步 ${okParts.join('、')}` : '已同步登录态';
 
-      if (expiredSoonest !== null) {
-        showToast(`${base}，但有认证头 Token 已过期（${humanizeDuration(expiredSoonest - now)}前）——请在浏览器重新登录后再同步`, 'warning', 6000);
-        return;
-      }
-      if (unknownCount > 0) {
-        const head = okParts.length ? base : '已写入登录态';
-        showToast(`${head}；另有 ${unknownCount} 个认证头取自上次抓包、无法确认是否最新——若已重新登录，请在该站点重发一次请求再同步`, 'warning', 6000);
+      if (stale.length > 0) {
+        showToast(`${base}；已跳过 ${stale.length} 个陈旧认证头（${stale.map(s => s.name).join('、')}）并从请求头移除——请先在浏览器重新登录并对其发起一次请求，再同步`, 'warning', 7000);
         return;
       }
       // 全部可确信当前：按最近 JWT 有效期给成功/临期提示
@@ -790,7 +847,7 @@ export default function ApiTester({ onCreateRule, prefillRequest, prefillName, o
           onClick={() => loadRequestToTab(item.request, item.autoRefreshCookie, item.name)}>
           <div className="flex-1 min-w-0">
             <div className="flex items-center gap-1 text-xs font-medium text-gray-700 dark:text-gray-200 truncate" style={{ fontSize: 11 }}>
-              <span className="truncate">{item.name}</span>
+              <span className="truncate" title={item.name}>{item.name}</span>
               {item.autoRefreshCookie && (
                 <span className="inline-flex shrink-0 text-green-500" aria-label="发送时自动同步登录态" data-tip="自动同步登录态">
                   <Icon name="key-round" size={12} />
@@ -848,25 +905,55 @@ export default function ApiTester({ onCreateRule, prefillRequest, prefillName, o
           </div>
         </div>
         {moving && (
-          <div className="px-2 pb-2 pt-0.5 flex flex-wrap items-center gap-1 bg-gray-50 dark:bg-slate-800/60" onClick={(e) => e.stopPropagation()}>
+          <div className="px-2 py-1 flex flex-wrap items-center gap-1 bg-gray-50 dark:bg-slate-800/60" onClick={(e) => e.stopPropagation()}>
             <span className="text-xs text-gray-400 mr-0.5" style={{ fontSize: 10 }}>移动到</span>
             <button
               disabled={!curGroup}
               onClick={() => { reassignSavedGroup(item.id, undefined); setMovingItemId(null); }}
-              className={`px-2 py-0.5 rounded-full text-xs border transition-colors ${!curGroup ? 'border-primary-300 bg-primary-50 text-primary-600 dark:bg-primary-900/30 cursor-default' : 'border-gray-200 dark:border-slate-600 text-gray-600 dark:text-gray-300 hover:bg-white dark:hover:bg-slate-700'}`}
-              style={{ fontSize: 10 }}>未分组</button>
+              className={`transition-colors ${!curGroup ? 'border-primary-300 bg-primary-50 text-primary-600 dark:bg-primary-900/30 cursor-default' : 'text-gray-600 dark:text-gray-300 hover:bg-white dark:hover:bg-slate-700'}`}
+              style={MOVE_CHIP_BOX}>未分组</button>
             {savedGroups.map(g => (
               <button
                 key={g.id}
                 disabled={curGroup === g.id}
                 onClick={() => { reassignSavedGroup(item.id, g.id); setMovingItemId(null); }}
-                className={`px-2 py-0.5 rounded-full text-xs border transition-colors ${curGroup === g.id ? 'border-primary-300 bg-primary-50 text-primary-600 dark:bg-primary-900/30 cursor-default' : 'border-gray-200 dark:border-slate-600 text-gray-600 dark:text-gray-300 hover:bg-white dark:hover:bg-slate-700'}`}
-                style={{ fontSize: 10 }}>{g.name}</button>
+                className={`transition-colors ${curGroup === g.id ? 'border-primary-300 bg-primary-50 text-primary-600 dark:bg-primary-900/30 cursor-default' : 'text-gray-600 dark:text-gray-300 hover:bg-white dark:hover:bg-slate-700'}`}
+                style={MOVE_CHIP_BOX}>{g.name}</button>
             ))}
+            {creatingGroupFor === item.id ? (
+              <span className="inline-flex items-center gap-1">
+                <input
+                  autoFocus
+                  value={newGroupName}
+                  onChange={(e) => setNewGroupName(e.target.value)}
+                  onClick={(e) => e.stopPropagation()}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') { e.stopPropagation(); createGroupAndMove(item.id, newGroupName); }
+                    else if (e.key === 'Escape') { e.stopPropagation(); setCreatingGroupFor(null); setNewGroupName(''); }
+                  }}
+                  placeholder="新分组名称"
+                  style={{ ...MOVE_CHIP_BOX, display: 'block', width: 96, color: 'var(--text2)', background: 'var(--field)' }}
+                />
+                <button
+                  onClick={(e) => { e.stopPropagation(); createGroupAndMove(item.id, newGroupName); }}
+                  disabled={!newGroupName.trim()}
+                  className="border-primary-300 bg-primary-50 text-primary-600 dark:bg-primary-900/30 disabled:opacity-50 disabled:cursor-not-allowed"
+                  style={MOVE_CHIP_BOX}
+                  aria-label="新建分组并移入"
+                  data-tip="新建并移入">确定</button>
+              </span>
+            ) : (
+              <button
+                onClick={(e) => { e.stopPropagation(); setNewGroupName(''); setCreatingGroupFor(item.id); }}
+                className="border-dashed text-gray-500 dark:text-slate-400 hover:bg-white dark:hover:bg-slate-700"
+                style={{ ...MOVE_CHIP_BOX, borderStyle: 'dashed' }}
+                aria-label="新建分组并移入"
+                data-tip="新建分组">+ 新建分组</button>
+            )}
             <button
               onClick={() => setMovingItemId(null)}
-              className="px-1.5 py-0.5 text-xs text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 ml-auto"
-              style={{ fontSize: 10 }}>取消</button>
+              className="text-xs text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 ml-auto"
+              style={{ ...MOVE_CHIP_BOX, border: 'none', background: 'transparent' }}>取消</button>
           </div>
         )}
       </div>
@@ -908,13 +995,16 @@ export default function ApiTester({ onCreateRule, prefillRequest, prefillName, o
   return (
     <div className="flex flex-col h-full bg-white dark:bg-slate-800">
       {/* Tab Bar */}
-      <div className="flex items-center border-b border-gray-100 dark:border-slate-700 bg-gray-50 dark:bg-slate-900 shrink-0" style={{ height: 28 }}>
-        <div ref={tabScrollRef} className="flex-1 flex items-center overflow-x-auto api-tab-scroll">
+      {/* 高度 33 而非 28：标签区 28px + 底部 5px 留白。标签多时 5px 横向滚动条落在留白里，
+          不再挤占标签高度把标签压扁（滚动条仍贴着条目底部，视觉上是一体的）。 */}
+      <div className="flex items-center border-b border-gray-100 dark:border-slate-700 bg-gray-50 dark:bg-slate-900 shrink-0" style={{ height: 33 }}>
+        <div ref={tabScrollRef} className="flex-1 flex items-center overflow-x-auto api-tab-scroll" style={{ height: 33 }}>
           {tabs.map((t, i) => (
             <div
               key={t.id}
+              data-tab-idx={i}
               onClick={() => setActiveIdx(i)}
-              className={`flex items-center gap-1 px-2 h-7 text-xs cursor-pointer border-r border-gray-200 dark:border-slate-700 shrink-0 max-w-[120px] ${
+              className={`flex items-center gap-1 px-2 h-7 text-xs cursor-pointer border-r border-gray-200 dark:border-slate-700 shrink-0 max-w-[200px] self-start ${
                 i === activeIdx ? 'bg-white dark:bg-slate-800 text-primary-600 font-medium' : 'text-gray-500 hover:bg-gray-100 dark:hover:bg-gray-700'
               }`}
             >
@@ -936,6 +1026,7 @@ export default function ApiTester({ onCreateRule, prefillRequest, prefillName, o
               ) : (
                 <span
                   className="truncate"
+                  title={t.name}
                   onClick={(e) => { if (i === activeIdx) { e.stopPropagation(); setEditingTabId(t.id); } }}
                   onDoubleClick={(e) => { e.stopPropagation(); setActiveIdx(i); setEditingTabId(t.id); }}
                 >{t.name}</span>
@@ -1195,6 +1286,12 @@ export default function ApiTester({ onCreateRule, prefillRequest, prefillName, o
                 <Icon name="refresh-cw" size={14} className={syncingCookie ? 'animate-spin' : ''} />
                 {syncingCookie ? '同步中...' : '同步登录态'}
               </button>
+              <button onClick={clearAuthCache}
+                className="flex items-center gap-1 px-1.5 py-1 text-xs border border-gray-200 dark:border-slate-700 rounded-md text-gray-500 dark:text-slate-400 hover:bg-gray-50 dark:hover:bg-gray-800"
+                title="清空该站点缓存的认证头快照（不含浏览器 Cookie）。若同步后仍用旧 token 登录失败、甚至浏览器会话被踢，用它丢弃旧快照再重新同步">
+                <Icon name="trash-2" size={13} />
+                清空认证头缓存
+              </button>
               <label className="flex items-center gap-1 text-xs text-gray-600 dark:text-gray-300 cursor-pointer select-none" style={{ fontSize: 11 }}
                 title="开启后，每次发送都会用浏览器最新的 Cookie 与认证头覆盖请求头，避免登录态过期">
                 <input type="checkbox" checked={tab.autoRefreshCookie}
@@ -1225,6 +1322,10 @@ export default function ApiTester({ onCreateRule, prefillRequest, prefillName, o
                 </div>
                 <div className="text-xs text-gray-500 mb-1.5" style={{ fontSize: 10, lineHeight: 1.5 }}>
                   一个都不勾 = 抓取所有站点的登录态；勾选后仅监听所选域名（含子域），可减少后台开销与隐私足迹。
+                  <br />
+                  <span className="text-amber-600 dark:text-amber-400">
+                    注意：只勾接口域名可能漏抓登录请求（登录常走 sso.xxx.com 等其它子域），导致同步到陈旧认证头——请把登录所在的域名一并勾上。
+                  </span>
                 </div>
                 {(() => {
                   const sites = [...new Set([...openedSites, ...whitelist])].sort();
@@ -1560,7 +1661,7 @@ export default function ApiTester({ onCreateRule, prefillRequest, prefillName, o
                             }}
                             className="form-input text-xs flex-1 min-w-0" style={{ padding: '1px 4px', fontSize: 11 }} />
                         ) : (
-                          <span className="text-xs font-medium text-gray-600 dark:text-gray-300 truncate flex-1" style={{ fontSize: 11 }}>{group.name}</span>
+                          <span className="text-xs font-medium text-gray-600 dark:text-gray-300 truncate flex-1" title={group.name} style={{ fontSize: 11 }}>{group.name}</span>
                         )}
                         <span className="text-xs text-gray-400 shrink-0" style={{ fontSize: 10 }}>{items.length}</span>
                         <div className="flex items-center gap-0.5 shrink-0 opacity-0 group-hover/hdr:opacity-100 transition-opacity" onClick={(e) => e.stopPropagation()}>
