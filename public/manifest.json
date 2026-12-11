@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "ApiMockFlow",
-  "version": "1.8.3",
+  "version": "1.8.4",
   "description": "修改请求参数和响应数据的浏览器插件",
   "permissions": ["storage", "unlimitedStorage", "cookies", "scripting", "webRequest"],
   "host_permissions": ["<all_urls>"],
@@ -13,13 +13,15 @@
     {
       "matches": ["<all_urls>"],
       "js": ["content.js"],
-      "run_at": "document_start"
+      "run_at": "document_start",
+      "all_frames": true
     },
     {
       "matches": ["<all_urls>"],
       "js": ["interceptor.js"],
       "run_at": "document_start",
-      "world": "MAIN"
+      "world": "MAIN",
+      "all_frames": true
     }
   ],
   "action": {

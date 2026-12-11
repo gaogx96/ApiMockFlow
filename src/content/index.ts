@@ -18,11 +18,21 @@ var INSTANCE_ID = String(Date.now()) + ':' + String(Math.floor(Math.random() * 1
 // 被更新实例接管后置真：此后本实例彻底噤声，killBadge 不再向拦截器发 active:false（避免误关停新实例激活的拦截器）。
 var superseded = false;
 
+// 是否在子框架（iframe）中运行。manifest 的 content_scripts 声明了 all_frames:true，
+// 因为大量后台系统（如 H+ 风格的 contabs.js）把业务页装在 <iframe class="J_iframe"> 里，
+// 真正的 XHR 发生在子框架；只注入顶层框架会表现成「工具抓不到也 mock 不了」。
+// 但角标是覆盖在页面右上角的单例 UI（top:0;right:0 · position:fixed），每个子框架各画一个会重叠堆叠，
+// 故子框架只做「状态同步 + 日志转发」的桥接，不创建角标。
+var IN_SUBFRAME = false;
+try { IN_SUBFRAME = window.top !== window; } catch (_) { IN_SUBFRAME = true; }
+
 var badge = document.createElement('div');
 badge.id = 'apimockflow-badge';
 badge.style.cssText = 'position:fixed;top:0;right:0;z-index:99999;color:white;padding:3px 8px;font-size:10px;font-family:sans-serif;border-radius:0 0 0 6px;pointer-events:none;transition:background 0.3s;display:none;';
-if (document.body) { document.body.appendChild(badge); }
-else { document.addEventListener('DOMContentLoaded', function () { (document.body || document.documentElement).appendChild(badge); }); }
+if (!IN_SUBFRAME) {
+  if (document.body) { document.body.appendChild(badge); }
+  else { document.addEventListener('DOMContentLoaded', function () { (document.body || document.documentElement).appendChild(badge); }); }
+}
 
 var badgeActive = false;
 var lastRuleCount = 0;
@@ -45,6 +55,7 @@ if (hasStorageApi) {
 function updateBadge(active: boolean, count: number, reqCount?: number) {
   badgeActive = active && count > 0;
   if (count > 0) lastRuleCount = count;
+  if (IN_SUBFRAME) { badge.style.display = 'none'; return; } // 子框架共用一个顶层角标，不重复绘制
   if (!cachedShowBadge) { badge.style.display = 'none'; return; }
   badge.style.display = 'block';
   if (badgeActive) {

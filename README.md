@@ -2,7 +2,7 @@
 
 Chrome 浏览器扩展 — API 请求拦截、Mock 数据注入、接口调试一体化工具。
 
-> 当前版本 **v1.8.3** · [下载最新 Release](https://github.com/gaogx96/ApiMockFlow/releases/latest)
+> 当前版本 **v1.8.4** · [下载最新 Release](https://github.com/gaogx96/ApiMockFlow/releases/latest)
 
 ---
 
@@ -45,6 +45,7 @@ Chrome 浏览器扩展 — API 请求拦截、Mock 数据注入、接口调试�
 - Toast 通知（替代 alert/confirm）
 - 页面 Badge 显示实时拦截数
 - 安装后自动注入已有标签页（无需刷新）；拦截器经 manifest `world:MAIN` 声明式注入，兼容严格 CSP 站点
+- 主文档与所有 iframe（`all_frames`）都注入：H+ 等「外壳 + `<iframe class="J_iframe">` 业务页」的后台系统，真正的 XHR 在子框架里，只在顶层注入会抓不到也 mock 不了
 
 ---
 
@@ -122,6 +123,11 @@ src/
 ---
 
 ## 更新日志
+
+### v1.8.4
+- **修复 iframe 内的接口「抓不到也 mock 不了」**。content script 与拦截器此前只注入顶层框架；而大量后台系统（典型是 H+ 风格后台外壳，如点众智投 `market-admin`：`contabs.js` 点击菜单时动态创建 `<iframe class="J_iframe">` 装载业务页）把每个业务页装在 iframe 里，XHR 全发生在子框架 —— 于是顶层框架的拦截器永远匹配不到，日志为空、规则不生效，而页面本身一切正常，极易误判成「插件坏了」。现在 manifest 的两条 `content_scripts` 与 background 的 `injectAllTabs` 兜底都加了 `all_frames`，主文档和所有 iframe 都会注入
+- 子框架只做「状态同步 + 日志转发」，不绘制角标（角标是 `position:fixed` 覆盖在右上角的单例 UI，每帧各画一个会重叠堆叠）；顶层角标仍照常统计
+- 排查手法沉淀：先用 CDP `Extensions.loadUnpacked` 加载 `dist/`，在 iframe 内 `evaluate` 检查 `window.__APII_INIT` 与 `String(window.fetch)` 是否被 patch，即可区分「没注入」与「注入了但规则没匹配」
 
 ### v1.8.3
 - **修复「同步登录态后浏览器会话反而过期」**。认证头缓存原先不记抓包时间，且陈旧快照会被照发：同步时把很久以前抓到的旧 token 写进请求头发出去，后端判定异常并踢掉会话，重新登录后又同步旧 token，形成死循环（重启浏览器清掉 session 缓存才恢复）。现在认证头带抓包时间戳，只写入「可确信是当前会话」的头——镜像已随实时 Cookie 校正、未过期 JWT、或 10 分钟内新抓到的；其余视为陈旧快照，**不写入请求头且从标签请求头中移除同名同值的旧值**，并在提示条如实说明跳过几个。已过期 JWT 优先判为陈旧（即便刚抓到也不再使用）
