@@ -1,0 +1,494 @@
+/* DevTools 面板样式：独立于 global.css。
+   不复用 global.css 的原因：那里有 body{width:640px;max-height:580px} 的弹窗尺寸约束，
+   以及一整套为 640px 弹窗定制的组件样式；面板是全宽、随 DevTools 窗口伸缩的，
+   强行复用会互相干扰。只借用同一套语义色思路，配色按 DevTools 原生深/浅色重写。 */
+
+:root {
+  /* 深色（DevTools 默认） */
+  --bg: #202124;
+  --bg-2: #292a2d;
+  --bg-3: #35363a;
+  --bg-hover: #3c3d41;
+  --line: #3c4043;
+  --line-2: #4a4d51;
+  --text: #e8eaed;
+  --text-2: #9aa0a6;
+  --text-3: #7a7f85;
+  --accent: #8ab4f8;
+  --accent-bg: #1a3557;
+  --ok: #81c995;
+  --warn: #fdd663;
+  --err: #f28b82;
+  --mono: 'SF Mono', Consolas, 'Roboto Mono', monospace;
+  color-scheme: dark;
+}
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg: #ffffff;
+    --bg-2: #f1f3f4;
+    --bg-3: #e8eaed;
+    --bg-hover: #e8eaed;
+    --line: #dadce0;
+    --line-2: #c4c7c5;
+    --text: #202124;
+    --text-2: #5f6368;
+    --text-3: #80868b;
+    --accent: #1a73e8;
+    --accent-bg: #e8f0fe;
+    --ok: #188038;
+    --warn: #b06000;
+    --err: #d93025;
+    color-scheme: light;
+  }
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body, #root { height: 100%; }
+body {
+  font: 12px/1.5 -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  overflow: hidden;
+}
+button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+/* ========== 面板骨架 ========== */
+.apf-panel {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+}
+
+/* ========== 顶部工具条 ========== */
+.apf-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--line);
+  flex: none;
+}
+.apf-scope {
+  flex: none;
+  height: 26px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 8px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background: var(--bg-2);
+  color: var(--text-2);
+  font-size: 11px;
+  white-space: nowrap;
+  transition: background .12s, color .12s, border-color .12s;
+}
+.apf-scope:hover { color: var(--text); border-color: var(--line-2); }
+.apf-scope.on { background: var(--accent-bg); color: var(--accent); border-color: var(--accent); }
+
+.apf-search {
+  flex: 1;
+  min-width: 120px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background: var(--bg-2);
+  color: var(--text-3);
+}
+.apf-search:focus-within { border-color: var(--accent); }
+.apf-search input {
+  flex: 1;
+  min-width: 0;
+  background: none;
+  border: 0;
+  outline: 0;
+  font: inherit;
+  font-size: 11.5px;
+  color: var(--text);
+}
+.apf-search input::placeholder { color: var(--text-3); }
+
+.apf-select {
+  flex: none;
+  height: 26px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background: var(--bg-2);
+  color: var(--text-2);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.apf-select:focus { outline: none; border-color: var(--accent); }
+
+.apf-reset {
+  flex: none;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 5px;
+  color: var(--accent);
+  font-size: 11px;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.apf-reset:hover { opacity: .8; }
+
+.apf-icon {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  display: grid;
+  place-items: center;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background: var(--bg-2);
+  color: var(--text-2);
+}
+.apf-icon:hover { color: var(--text); border-color: var(--line-2); }
+.apf-icon:disabled { opacity: .6; cursor: default; }
+.apf-icon.spin svg { animation: apf-spin .7s linear infinite; }
+@keyframes apf-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .apf-icon.spin svg { animation: none; }
+}
+
+/* ========== 列表 ========== */
+.apf-scroll { flex: 1; min-height: 0; overflow: auto; }
+
+/* table-layout:fixed 是关键：默认 auto 布局下，一条超长 URL 会把整张表撑宽，
+   出现横向滚动条，操作按钮被挤到视口外、必须先拉进度条才能点到。
+   fixed 布局让列宽严格按表头的 width 分配，URL 列靠 ellipsis 截断。 */
+.apf-table {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+  font-size: 11.5px;
+}
+.apf-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  text-align: left;
+  font-weight: 500;
+  color: var(--text-2);
+  padding: 5px 8px;
+  background: var(--bg-2);
+  border-bottom: 1px solid var(--line);
+  white-space: nowrap;
+}
+.apf-table tbody td {
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--line);
+  vertical-align: middle;
+  /* fixed 布局下 td 默认会按内容最小宽度撑开，显式 overflow 才能让 URL 真正省略 */
+  overflow: hidden;
+}
+.apf-table tbody tr { cursor: pointer; }
+.apf-table tbody tr:hover { background: var(--bg-2); }
+.apf-table tbody tr.sel { background: var(--accent-bg); }
+
+.apf-m {
+  font-family: var(--mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: .3px;
+}
+.apf-m.GET { color: #8ab4f8; }
+.apf-m.POST { color: var(--ok); }
+.apf-m.PUT, .apf-m.PATCH { color: var(--warn); }
+.apf-m.DELETE { color: var(--err); }
+@media (prefers-color-scheme: light) {
+  .apf-m.GET { color: #1a73e8; }
+}
+
+.apf-url {
+  display: block;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.apf-st { font-family: var(--mono); font-size: 10.5px; font-weight: 600; }
+.apf-st.s2 { color: var(--ok); }
+.apf-st.s3 { color: var(--warn); }
+.apf-st.s4, .apf-st.s5 { color: var(--err); }
+.apf-st.none { color: var(--text-3); }
+
+.apf-type {
+  display: inline-block;
+  padding: 0 5px;
+  border-radius: 3px;
+  font-size: 9.5px;
+  background: var(--bg-3);
+  color: var(--text-3);
+}
+.apf-rule {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 0 5px;
+  border-radius: 3px;
+  font-size: 9.5px;
+  background: var(--accent-bg);
+  color: var(--accent);
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+}
+
+.apf-time {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+/* 行内操作：hover / 选中时才显示，不占静默视觉 */
+.apf-acts {
+  display: flex;
+  gap: 2px;
+  justify-content: flex-end;
+  opacity: 0;
+  transition: opacity .12s;
+}
+.apf-table tbody tr:hover .apf-acts,
+.apf-table tbody tr.sel .apf-acts { opacity: 1; }
+
+.apf-act {
+  height: 20px;
+  padding: 0 6px;
+  display: inline-flex;
+  align-items: center;
+  border-radius: 4px;
+  font-size: 10px;
+  color: var(--text-2);
+  border: 1px solid transparent;
+  white-space: nowrap;
+}
+.apf-act:hover { background: var(--bg-hover); color: var(--text); border-color: var(--line-2); }
+.apf-act.primary { color: var(--accent); }
+.apf-act.primary:hover { background: var(--accent-bg); border-color: var(--accent); }
+
+/* ========== 空 / 错误 ========== */
+.apf-empty {
+  padding: 60px 20px;
+  text-align: center;
+  color: var(--text-3);
+  font-size: 12px;
+  line-height: 1.8;
+}
+.apf-err {
+  margin: 12px;
+  padding: 8px 11px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--err) 14%, transparent);
+  color: var(--err);
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+
+/* ========== 底部状态 ========== */
+.apf-foot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-top: 1px solid var(--line);
+  background: var(--bg-2);
+  color: var(--text-3);
+  font-size: 11px;
+  flex: none;
+}
+.apf-foot-sep { opacity: .5; }
+/* tabId 诊断：等宽 + 靠右，不抢主信息注意力 */
+.apf-foot-tab {
+  margin-left: auto;
+  font-family: var(--mono);
+  font-size: 10px;
+  opacity: .7;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ========== 面板外壳与页签 ========== */
+.apf-shell { height: 100%; display: flex; flex-direction: column; background: var(--bg); }
+.apf-ptabs {
+  display: flex; align-items: center; gap: 2px;
+  padding: 0 8px; height: 32px; flex: none;
+  background: var(--bg-2); border-bottom: 1px solid var(--line);
+}
+.apf-ptab {
+  padding: 4px 11px; border-radius: 5px;
+  font-size: 11.5px; font-weight: 500; color: var(--text-2);
+  border: 1px solid transparent; white-space: nowrap;
+}
+.apf-ptab:hover { background: var(--bg-3); color: var(--text); }
+.apf-ptab.active { background: var(--accent-bg); color: var(--accent); border-color: var(--accent); }
+.apf-pane { flex: 1; min-height: 0; overflow: hidden; }
+
+/* ========== 通用按钮 ========== */
+.apf-btn {
+  height: 26px; padding: 0 11px; flex: none;
+  display: inline-flex; align-items: center; gap: 4px;
+  border-radius: 5px; font-size: 11.5px;
+  background: var(--bg-3); color: var(--text); border: 1px solid var(--line);
+  white-space: nowrap;
+}
+.apf-btn:hover { border-color: var(--line-2); }
+.apf-btn:disabled { opacity: .55; cursor: default; }
+.apf-btn.primary { background: var(--accent); color: var(--bg); border-color: var(--accent); font-weight: 600; }
+.apf-btn.primary:hover:not(:disabled) { filter: brightness(1.08); }
+
+/* ========== Mock 对话框 ========== */
+.apf-overlay {
+  position: fixed; inset: 0; z-index: 50;
+  background: rgba(0,0,0,.55);
+  display: flex; align-items: center; justify-content: center;
+  padding: 20px;
+}
+.apf-dialog {
+  width: 100%; max-width: 560px; max-height: 100%;
+  display: flex; flex-direction: column;
+  background: var(--bg-2); border: 1px solid var(--line-2); border-radius: 10px;
+  box-shadow: 0 24px 60px rgba(0,0,0,.6);
+  overflow: hidden;
+}
+.apf-dlg-head {
+  display: flex; align-items: center; gap: 7px; flex: none;
+  padding: 11px 14px; border-bottom: 1px solid var(--line);
+  font-size: 12.5px; font-weight: 600;
+}
+.apf-dlg-sub {
+  font-weight: 400; font-size: 11px; color: var(--text-3);
+  font-family: var(--mono); max-width: 260px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.apf-dlg-x { margin-left: auto; width: 22px; height: 22px; display: grid; place-items: center; border-radius: 4px; color: var(--text-3); }
+.apf-dlg-x:hover { background: var(--bg-hover); color: var(--text); }
+.apf-dlg-body {
+  flex: 1; min-height: 0; overflow-y: auto;
+  padding: 12px 14px; display: flex; flex-direction: column; gap: 10px;
+}
+.apf-dlg-foot {
+  flex: none; display: flex; justify-content: flex-end; gap: 8px;
+  padding: 10px 14px; border-top: 1px solid var(--line);
+}
+.apf-dlg-err {
+  padding: 6px 9px; border-radius: 4px; font-size: 11.5px;
+  background: color-mix(in srgb, var(--err) 14%, transparent); color: var(--err);
+}
+
+/* 表单字段 */
+.apf-field { display: flex; flex-direction: column; gap: 4px; }
+.apf-field > span { font-size: 10.5px; color: var(--text-2); font-weight: 500; }
+.apf-field input, .apf-field select, .apf-field textarea {
+  font: inherit; font-size: 11.5px;
+  padding: 5px 8px; border-radius: 5px;
+  background: var(--bg); color: var(--text);
+  border: 1px solid var(--line); outline: 0;
+  font-family: var(--mono);
+}
+.apf-field input:focus, .apf-field select:focus, .apf-field textarea:focus { border-color: var(--accent); }
+.apf-field textarea { resize: vertical; line-height: 1.6; min-height: 70px; }
+.apf-row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.apf-hint { font-size: 10.5px; color: var(--text-3); line-height: 1.7; }
+.apf-hint b { color: var(--text-2); font-weight: 500; }
+
+/* 分段选择（改请求 / 改响应） */
+.apf-seg { display: inline-flex; padding: 2px; gap: 2px; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; align-self: flex-start; }
+.apf-seg button {
+  padding: 4px 12px; border-radius: 4px; font-size: 11px;
+  color: var(--text-2); background: none; border: none;
+}
+.apf-seg button:hover:not(:disabled) { background: var(--bg-3); color: var(--text); }
+.apf-seg button.on { background: var(--accent-bg); color: var(--accent); font-weight: 600; }
+.apf-seg button:disabled { opacity: .45; cursor: default; }
+
+/* ========== API 测试 ========== */
+.apf-api { height: 100%; display: flex; flex-direction: column; gap: 9px; padding: 10px 12px; overflow: hidden; }
+.apf-api-row { display: flex; gap: 6px; align-items: center; flex: none; }
+.apf-api-url {
+  flex: 1; min-width: 0; height: 26px; padding: 0 9px;
+  font-family: var(--mono); font-size: 11.5px;
+  background: var(--bg-2); color: var(--text);
+  border: 1px solid var(--line); border-radius: 5px; outline: 0;
+}
+.apf-api-url:focus { border-color: var(--accent); }
+.apf-api-cols { flex: 1; min-height: 0; display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.apf-api-col { min-width: 0; display: flex; flex-direction: column; gap: 9px; overflow-y: auto; }
+.apf-api-col .apf-field textarea { min-height: 90px; }
+.apf-api-status { display: flex; align-items: center; gap: 9px; font-size: 11.5px; flex: none; }
+.apf-api-meta { color: var(--text-3); font-family: var(--mono); font-size: 10.5px; }
+.apf-api-toggle { margin-left: auto; font-size: 10.5px; color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
+.apf-api-pre {
+  margin: 0; padding: 8px; overflow: auto; flex: 1; min-height: 60px;
+  font-family: var(--mono); font-size: 10.5px; line-height: 16px;
+  background: var(--bg-2); color: var(--text);
+  border: 1px solid var(--line); border-radius: 5px;
+  white-space: pre; tab-size: 2;
+}
+.apf-api-pre.small { flex: none; max-height: 120px; color: var(--text-2); }
+
+/* ========== 规则列表 ========== */
+.apf-rules { height: 100%; display: flex; flex-direction: column; }
+.apf-rule-row {
+  display: flex; align-items: center; gap: 10px;
+  padding: 7px 10px; border-bottom: 1px solid var(--line);
+}
+.apf-rule-row:hover { background: var(--bg-2); }
+.apf-rule-row.hl { background: var(--accent-bg); box-shadow: inset 2px 0 0 var(--accent); }
+.apf-rule-main { flex: 1; min-width: 0; }
+.apf-rule-name { font-size: 11.5px; font-weight: 500; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.apf-rule-meta { display: flex; align-items: center; gap: 5px; margin-top: 2px; flex-wrap: wrap; }
+.apf-rule-match {
+  font-family: var(--mono); font-size: 10.5px; color: var(--text-2);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 340px;
+}
+.apf-rule-chip {
+  padding: 0 5px; border-radius: 3px; font-size: 9.5px;
+  background: var(--bg-3); color: var(--text-3); white-space: nowrap;
+}
+.apf-rule-acts { display: inline-flex; gap: 3px; }
+
+/* 开关 */
+.apf-switch {
+  width: 28px; height: 16px; flex: none; position: relative;
+  border-radius: 8px; background: var(--bg-3); border: 1px solid var(--line);
+  transition: background .15s, border-color .15s;
+}
+.apf-switch span {
+  position: absolute; top: 1px; left: 1px;
+  width: 12px; height: 12px; border-radius: 50%;
+  background: var(--text-3);
+  transition: transform .15s, background .15s;
+}
+.apf-switch.on { background: var(--accent); border-color: var(--accent); }
+.apf-switch.on span { transform: translateX(12px); background: var(--bg); }
+
+/* 字段标题行：左侧标签 + 右侧小型操作按钮（如「格式化」） */
+.apf-field-head {
+  display: flex; align-items: center; gap: 8px;
+  font-size: 10.5px; color: var(--text-2); font-weight: 500;
+}
+.apf-mini-btn {
+  margin-left: auto;
+  height: 18px; padding: 0 6px;
+  border-radius: 4px; font-size: 10px;
+  font-family: var(--mono);
+  color: var(--text-3); background: none;
+  border: 1px solid var(--line);
+  transition: color .12s, border-color .12s;
+}
+.apf-mini-btn:hover { color: var(--accent); border-color: var(--accent); }

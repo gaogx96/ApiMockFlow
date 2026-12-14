@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef, useCallback, lazy, Suspense } from 
 import Icon from './components/Icon';
 import { AppState, Rule, RuleMatch, CreateRuleContext, InterceptedRequest } from '../shared/types';
 import { ApiRequest } from '../shared/api-types';
+import { isObservedLog } from '../shared/log-view';
 import RuleList from './pages/RuleList';
 import RuleEditor from './pages/RuleEditor';
 import ErrorBoundary from './ErrorBoundary';
@@ -36,8 +37,7 @@ const normLogRefreshState = (s: any): LogRefreshState | null =>
 // 是否存在「已冻结」视图（自动刷新关且记了冻结点）。仅此时角标才需按冻结点重算，否则用廉价的 LOG_COUNT。
 const hasFrozenScope = (rs: LogRefreshState | null): boolean =>
   !!rs && ((!rs.autoRefresh.observed && rs.freezeAt.observed != null) || (!rs.autoRefresh.rule && rs.freezeAt.rule != null));
-const isObservedLog = (log: InterceptedRequest) =>
-  log.kind === 'observed' || (!log.kind && (!log.ruleIds || log.ruleIds.length === 0));
+// isObservedLog 来自 shared/log-view，与 NetworkLog / DevTools 面板同口径
 // 冻结感知计数：与 NetworkLog 的口径一致，冻结视图只数 timestamp <= 冻结点的日志。
 const countVisibleLogs = (logs: InterceptedRequest[], rs: LogRefreshState): number => {
   const capFor = (scope: 'observed' | 'rule') => (rs.autoRefresh[scope] ? null : rs.freezeAt[scope]);

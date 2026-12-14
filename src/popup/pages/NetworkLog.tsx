@@ -10,6 +10,9 @@ import { ApiRequest } from '../../shared/api-types';
 import { parseMultipartBody } from '../../shared/import-parser';
 import { formatJsonForDisplay } from '../../shared/json-format';
 import { sideBySideDiff, LCS_CELL_LIMIT, DiffLine } from '../../shared/diff';
+import {
+  RESOURCE_TYPES, shortTypeLabel, statusOf, statusBucket, isObservedLog, STATUS_BUCKET_LABEL,
+} from '../../shared/log-view';
 import MultiSelect from '../components/MultiSelect';
 import { showConfirm, showToast } from '../../shared/toast';
 
@@ -25,19 +28,6 @@ interface Props {
   onClear: () => void;
 }
 
-// 资源类型枚举：**抓取类型**（观察模式记录哪些）与**筛选类型**（日志页只看哪些）
-// 共用这一份定义，避免「抓了却筛不到」。与 background 的 observeResourceTypes 同源。
-const RESOURCE_TYPES = [
-  { id: 'fetch', label: 'Fetch' },
-  { id: 'xmlhttprequest', label: 'XHR' },
-  { id: 'document', label: 'Document' },
-  { id: 'script', label: 'Script' },
-  { id: 'stylesheet', label: 'Stylesheet' },
-  { id: 'image', label: 'Image' },
-  { id: 'font', label: 'Font' },
-  { id: 'media', label: 'Media' },
-  { id: 'other', label: 'Other' },
-] as const;
 
 export default function NetworkLog({ onCreateRule, observeEnabled, observeResourceTypes, onObserveChange, onOpenRequest, onReplay, onOpenRule, onClear }: Props) {
   const [logs, setLogs] = useState<InterceptedRequest[]>([]);
@@ -215,7 +205,7 @@ export default function NetworkLog({ onCreateRule, observeEnabled, observeResour
       .catch(() => showToast('复制失败，请检查剪贴板权限', 'error'));
   };
 
-  const isObservedLog = (log: InterceptedRequest) => log.kind === 'observed' || (!log.kind && (!log.ruleIds || log.ruleIds.length === 0));
+  // isObservedLog 来自 shared/log-view（与 App.tsx 角标计数、DevTools 面板同口径）
   // 视图冻结：某视图自动刷新关闭时，只保留冻结时刻及之前的日志，之后新增的隐藏（重开弹窗仍冻结）。
   const capFor = (scope: 'observed' | 'rule') => (autoRefresh[scope] ? null : freezeAt[scope]);
   const withinCap = (log: InterceptedRequest, scope: 'observed' | 'rule') => {
@@ -257,17 +247,7 @@ export default function NetworkLog({ onCreateRule, observeEnabled, observeResour
   // 选中项已无日志时补占位，避免 Select 渲染空白（不标红、不自动清筛选）。
   const filterTabMissing = filterTabId !== '' && !tabOptions.some(o => o.value === String(filterTabId));
 
-  const statusOf = (log: InterceptedRequest): number | undefined =>
-    log.modifiedResponse?.status ?? log.originalResponse?.status;
-  const statusBucket = (log: InterceptedRequest): '2xx' | '3xx' | '4xx' | '5xx' | 'none' => {
-    const s = statusOf(log);
-    if (!s) return 'none';
-    if (s >= 500) return '5xx';
-    if (s >= 400) return '4xx';
-    if (s >= 300) return '3xx';
-    if (s >= 200) return '2xx';
-    return '5xx';
-  };
+  // statusOf / statusBucket 来自 shared/log-view（与 DevTools 面板同口径）
 
   const filtered = scopedLogs.filter((log) => {
     const matchSearch = !search
@@ -277,7 +257,7 @@ export default function NetworkLog({ onCreateRule, observeEnabled, observeResour
     const matchResourceType = !filterResourceType || log.resourceType === filterResourceType;
     // 历史日志没有 tabId，只在「全部」下可见，不会被某个标签页筛掉。
     const matchTab = filterTabId === '' || log.tabId === filterTabId;
-    const matchStatus = filterStatus === '' || statusBucket(log) === filterStatus;
+    const matchStatus = filterStatus === '' || statusBucket(statusOf(log)) === filterStatus;
     return matchSearch && matchMethod && matchResourceType && matchTab && matchStatus;
   });
   const anyBodyTruncated = searchBody && !!search && scopedLogs.some(bodySearchTruncated);
@@ -285,8 +265,11 @@ export default function NetworkLog({ onCreateRule, observeEnabled, observeResour
   // 状态码分段选项：只列当前视图里出现的分段，带条数。
   const statusOptions = useMemo(() => {
     const counts: Record<string, number> = {};
-    for (const log of scopedLogs) counts[statusBucket(log)] = (counts[statusBucket(log)] || 0) + 1;
-    const labels: Record<string, string> = { '2xx': '2xx', '3xx': '3xx', '4xx': '4xx', '5xx': '5xx', none: '无状态' };
+    for (const log of scopedLogs) {
+      const b = statusBucket(statusOf(log));
+      counts[b] = (counts[b] || 0) + 1;
+    }
+    const labels = STATUS_BUCKET_LABEL;
     return (['2xx', '3xx', '4xx', '5xx', 'none'] as const)
       .filter(b => counts[b])
       .map(b => ({ value: b, label: `${labels[b]} (${counts[b]})` }));
@@ -301,7 +284,7 @@ export default function NetworkLog({ onCreateRule, observeEnabled, observeResour
   };
 
   const resourceTypes = Array.from(new Set(observedLogs.map(log => log.resourceType).filter((type): type is string => !!type)));
-  const resourceTypeLabel = (type: string) => type === 'xmlhttprequest' ? 'XHR' : type === 'fetch' ? 'Fetch' : type;
+  const resourceTypeLabel = (type: string) => shortTypeLabel(type);
 
   const formatTime = (ts: number) => {
     const d = new Date(ts);
