@@ -2,7 +2,7 @@
 
 Chrome 浏览器扩展 — API 请求拦截、Mock 数据注入、接口调试一体化工具。
 
-> 当前版本 **v1.8.4** · [下载最新 Release](https://github.com/gaogx96/ApiMockFlow/releases/latest)
+> 当前版本 **v1.8.5** · [下载最新 Release](https://github.com/gaogx96/ApiMockFlow/releases/latest)
 
 ---
 
@@ -65,7 +65,7 @@ Chrome 浏览器扩展 — API 请求拦截、Mock 数据注入、接口调试�
 npm install          # 安装依赖
 npm run dev          # 开发模式
 npm run build        # 生产构建（esbuild 压缩，输出到 dist/）
-npm test             # 运行单测（vitest，199 个用例）
+npm test             # 运行单测（vitest，235 个用例）
 ```
 
 ---
@@ -123,6 +123,15 @@ src/
 ---
 
 ## 更新日志
+
+### v1.8.5
+- **修复中文输入法下按 Enter 误触发操作**（8 处）。用拼音/日文/韩文输入时，「按 Enter 选候选词」的 keydown 同样满足 `key === 'Enter'`，被当成提交：分组名 / 标签名被截断成拼音前缀、搜索框一按回车就跳走、**URL 栏选词那一下直接把请求发出去**。新增 `shared/ime.ts` 的 `isImeComposing()`，判据同时看 `isComposing` 与 `keyCode === 229`——只留前者在 Safari 上挡不住（WebKit bug 165004 会让 `compositionend` 先于确认用的 keydown 派发，此时 `isComposing` 已被重置）。按钮/下拉等非文本控件不受影响，保持原样
+- **修复白名单「配了却没生效」**。原先只要白名单里**任意一条**生成了非法的 match pattern，`addListener` 就整条抛错，catch 里静默回退 `<all_urls>`——白名单整体失效、变成全站抓取，且没有任何提示，用户以为限定了范围实际没有。典型触发：`[::1]`（归一后变成 `::1`）、含空格的域名（URL 解析失败）。改为 `shared/domain-filter.ts` 逐条校验、逐条丢弃，正常条目照常生效；弹窗复用同一纯函数，把无效条目标红并提示「该条已被忽略（不影响其它条目）」
+- **降低后台常驻开销**。`webRequest.onCompleted` 原在每个 script / stylesheet / image / font / media 完成事件上都读三次 `chrome.storage.local`（一个普通页面 50~200 次），而观察开关默认是关的。改为模块顶层读一次、整条 SW 生命周期共用一个在途 promise。**刻意不用「先同步返回」**：那会让冷启动几毫秒内的观察事件静默丢失，观察日志出现无法解释的空洞；现在事件排队等一次种子，一条都不丢
+- **白名单刷新按钮给了反馈**：点击后图标旋转、文字变「读取中」，读完显示「已刷新 · 发现 N 个站点」并在 2.6 秒后淡出（此前列表没变化时看不出点没点上），同时带 `aria-live` 播报
+- **暗色模式补齐原生控件**：设 `color-scheme`，暗色下 checkbox 勾选态、文本选中高亮、自动填充底色不再残留系统亮色
+- **字体只打包 latin 子集**：产物字体从 30 个文件 / ~330 KB 降到 10 个 / 148.5 KB。界面文案是中文、走 PingFang SC / Microsoft YaHei 回退，latin-ext 与 vietnamese 一个字形都用不到
+- 新增 `domain-filter` 与 `ime` 相关单测，共 235 用例；`interceptor.js` 仍为 51.51 kB，运行时层未改动
 
 ### v1.8.4
 - **修复 iframe 内的接口「抓不到也 mock 不了」**。content script 与拦截器此前只注入顶层框架；而大量后台系统（典型是 H+ 风格后台外壳，如点众智投 `market-admin`：`contabs.js` 点击菜单时动态创建 `<iframe class="J_iframe">` 装载业务页）把每个业务页装在 iframe 里，XHR 全发生在子框架 —— 于是顶层框架的拦截器永远匹配不到，日志为空、规则不生效，而页面本身一切正常，极易误判成「插件坏了」。现在 manifest 的两条 `content_scripts` 与 background 的 `injectAllTabs` 兜底都加了 `all_frames`，主文档和所有 iframe 都会注入

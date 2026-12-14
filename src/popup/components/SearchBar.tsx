@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
 import Icon from './Icon';
+import { isImeComposing } from '../../shared/ime';
 
 /**
  * 统一搜索栏（石墨薄雾）
@@ -30,7 +31,8 @@ export default function SearchBar({ query, onQueryChange, count, index, onNext, 
         value={query}
         onChange={(e) => onQueryChange(e.target.value)}
         onKeyDown={(e) => {
-          if (e.key === 'Enter') { e.preventDefault(); e.shiftKey ? onPrev() : onNext(); }
+          // 中文输入时按 Enter 是在选候选词，不能拿去跳转匹配（见 shared/ime.ts）
+          if (e.key === 'Enter' && !isImeComposing(e)) { e.preventDefault(); e.shiftKey ? onPrev() : onNext(); }
           else if (e.key === 'Escape') { e.preventDefault(); onClose(); }
         }}
         placeholder={placeholder}

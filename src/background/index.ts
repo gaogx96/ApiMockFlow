@@ -1,6 +1,7 @@
 // ===== ApiMockFlow Background Service Worker =====
 import { appendLog, getAllLogs, countLogs, clearAll, clearScope, migrateFromStorageOnce } from './logStore';
 import { isAuthFresh as isAuthFreshShared } from '../shared/auth-freshness';
+import { buildFilterUrls } from '../shared/domain-filter';
 
 console.log('[ApiMockFlow] Background worker started');
 
@@ -193,40 +194,8 @@ try {
 } catch (_) { authCacheRestored = true; /* session 不可用则直接放行落盘 */ }
 
 // 抓取域名白名单：留空 = 抓取所有站点；非空 = 只监听这些域名（及子域），减少后台唤醒。
+// 归一与 pattern 生成见 shared/domain-filter.ts（与弹窗共用，弹窗据此把无效条目标红）。
 const WHITELIST_KEY = 'authCaptureWhitelist';
-
-function normalizeDomain(input: string): string | null {
-  let s = (input || '').trim().toLowerCase();
-  if (!s) return null;
-  s = s.replace(/^\*+\.?/, ''); // 去掉前导 * 或 *.
-  try {
-    s = new URL(/^[a-z][a-z0-9+.-]*:\/\//.test(s) ? s : 'http://' + s).hostname;
-  } catch {
-    s = s.replace(/[/:?#].*$/, ''); // 兜底：去掉端口/路径/查询
-  }
-  s = s.replace(/^\[|\]$/g, ''); // 去 IPv6 括号
-  return s || null;
-}
-
-// IP、localhost、单标签主机不追加 "*." 子域 pattern（否则 match pattern 非法或无意义）
-function isIpOrSingleLabel(host: string): boolean {
-  return /^[\d.]+$/.test(host) || host === 'localhost' || host.includes(':') || !host.includes('.');
-}
-
-function domainToPatterns(domain: string): string[] {
-  const pats = [`*://${domain}/*`];
-  if (!isIpOrSingleLabel(domain)) pats.push(`*://*.${domain}/*`);
-  return pats;
-}
-
-function buildFilterUrls(whitelist: string[]): string[] {
-  const norm = (whitelist || []).map(normalizeDomain).filter((d): d is string => !!d);
-  const uniq = [...new Set(norm)];
-  if (uniq.length === 0) return ['<all_urls>']; // 空 / 全部无效 → 抓取所有，保证功能不失效
-  const urls = new Set<string>();
-  for (const d of uniq) for (const p of domainToPatterns(d)) urls.add(p);
-  return [...urls];
-}
 
 const authHeaderListener = (details: chrome.webRequest.OnBeforeSendHeadersDetails): chrome.webRequest.BlockingResponse | undefined => {
   const headers = details.requestHeaders;
@@ -305,7 +274,9 @@ function registerAuthListener(whitelist: string[]) {
   try {
     chrome.webRequest.onBeforeSendHeaders.addListener(authHeaderListener, { urls, types: ['xmlhttprequest'] }, ['requestHeaders', 'extraHeaders']);
   } catch (_) {
-    // 某个 pattern 非法时回退到全量，保证功能不失效
+    // 兜底：buildFilterUrls 已逐条校验过 pattern 合法性，正常不会走到这里。万一仍被拒
+    // （如未来 Chrome 收紧了 pattern 语法），宁可退回全站也不要让「同步登录态」彻底失灵——
+    // 这与旧版「某条非法就整条回退」不同：旧版是常态触发且静默扩大范围，这里只是最后一道保险。
     try {
       chrome.webRequest.onBeforeSendHeaders.addListener(authHeaderListener, { urls: ['<all_urls>'], types: ['xmlhttprequest'] }, ['requestHeaders', 'extraHeaders']);
     } catch (_2) { /* ignore */ }
@@ -553,17 +524,47 @@ const WEB_REQUEST_TYPE_MAP: Record<string, string> = {
   websocket: 'other', webbundle: 'other', csp_report: 'other',
 };
 
+// 观察开关的内存快照。旧实现每个 onCompleted 事件都 Promise.all 三次 storage.local.get，
+// 而 XHR/fetch 在上面第 531 行就被 WEB_REQUEST_TYPE_MAP 挡掉，真正付这笔代价的是
+// 每个 script/stylesheet/image/font/media/main_frame —— 一个普通页面 50~200 次。
+// 改法：顶层只发一次 get(['a','b','c'])，整条 SW 生命周期共用同一个在途 promise。
+// 注意不能「首行同步返回」：冷启动时种子还没回来，此时 return 会把真实观察事件丢掉，
+// 表现为观察日志出现无法解释的空洞。这里让事件排队等这一次种子，一条都不丢。
+// 与下方 onMessage 里 SET_OBSERVE 的写回保持同步，避免读路径读到过期值。
+interface ObserveState { globalEnabled: boolean; observeEnabled: boolean; observeResourceTypes: string[] }
+const observeState: ObserveState = {
+  globalEnabled: true,
+  observeEnabled: false,
+  observeResourceTypes: ['fetch', 'xmlhttprequest'],
+};
+const observeStateReady: Promise<ObserveState> = new Promise((resolve) => {
+  try {
+    chrome.storage.local.get(['globalEnabled', 'observeEnabled', 'observeResourceTypes'], (res) => {
+      if (res?.globalEnabled !== undefined) observeState.globalEnabled = res.globalEnabled !== false;
+      if (res?.observeEnabled !== undefined) observeState.observeEnabled = res.observeEnabled === true;
+      if (Array.isArray(res?.observeResourceTypes)) observeState.observeResourceTypes = res.observeResourceTypes;
+      resolve(observeState);
+    });
+  } catch { resolve(observeState); }
+});
+// 开关变化时同步内存（弹窗改了 observe/global 后，已排队的 onCompleted 也能看到最新值）。
+// 只关心这三个键；SET_OBSERVE 的写回本身也会触发这里，双保险。
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== 'local') return;
+  if (changes.globalEnabled) observeState.globalEnabled = changes.globalEnabled.newValue !== false;
+  if (changes.observeEnabled) observeState.observeEnabled = changes.observeEnabled.newValue === true;
+  if (changes.observeResourceTypes && Array.isArray(changes.observeResourceTypes.newValue)) {
+    observeState.observeResourceTypes = changes.observeResourceTypes.newValue;
+  }
+});
+
 // Fetch/XHR are logged by the page interceptor with body details. Other resource types
 // can only be observed from webRequest, so keep their logs lightweight and non-duplicated.
 chrome.webRequest.onCompleted.addListener((details) => {
   const resourceType = WEB_REQUEST_TYPE_MAP[details.type];
   if (!resourceType || !/^https?:\/\//i.test(details.url)) return;
-  Promise.all([
-    storageGet<boolean>('globalEnabled', true),
-    storageGet<boolean>('observeEnabled', false),
-    storageGet<string[]>('observeResourceTypes', ['fetch', 'xmlhttprequest']),
-  ]).then(([globalEnabled, observeEnabled, observeTypes]) => {
-    if (!globalEnabled || !observeEnabled || !observeTypes.includes(resourceType)) return;
+  observeStateReady.then((st) => {
+    if (!st.globalEnabled || !st.observeEnabled || !st.observeResourceTypes.includes(resourceType)) return;
     const responseHeaders: Record<string, string> = {};
     for (const header of details.responseHeaders || []) {
       if (header.name) responseHeaders[header.name] = header.value || '';
@@ -620,6 +621,10 @@ chrome.runtime.onMessage.addListener((msg: any, _sender: any, sendResponse: any)
     const resourceTypes = Array.isArray(p.resourceTypes)
       ? p.resourceTypes.filter((x: unknown): x is string => typeof x === 'string' && allowedTypes.includes(x))
       : ['fetch', 'xmlhttprequest'];
+    // 立即更新内存快照：用户刚点完开关，紧接着到达的 onCompleted 必须按新值判定，
+    // 不能等 storage.onChanged 绕一圈回来（那中间可能漏掉几条观察日志）。
+    observeState.observeEnabled = enabled;
+    observeState.observeResourceTypes = resourceTypes;
     // Serial + atomic write: rapid checkbox clicks must not let an earlier async
     // write overwrite the latest selection, nor briefly sync half the state.
     observeWriteQueue = observeWriteQueue.then(() => storageSetMany({
@@ -663,6 +668,9 @@ chrome.runtime.onMessage.addListener((msg: any, _sender: any, sendResponse: any)
   }
 
   if (t === 'TOGGLE_GLOBAL') {
+    // 存储仍按原样写 msg.payload（不改持久化数据形状）；内存快照统一按「非 false 即启用」
+    // 归一，与 observeStateReady 里的读路径口径一致。
+    observeState.globalEnabled = msg.payload !== false;
     storageSet('globalEnabled', msg.payload).then(() => {
       setIcon(msg.payload);
       if (msg.payload) injectAllTabs();

@@ -9,6 +9,10 @@
    暗色沿用 html.dark（匹配 App.tsx 的 classList 切换，不用 data-theme）。
    ===================================================================== */
 :root {
+  /* 让浏览器按亮色渲染「不受 CSS 控制」的原生部件：checkbox/radio 的勾选态、文本选中高亮、
+     自动填充底色、原生滚动条槽、以及表单控件的默认外观。不设的话，暗色下这些仍是系统亮色，
+     与 --surface 撞在一起像没做完的半成品。暗色值见下方 html.dark。 */
+  color-scheme: light;
   --page: #e8e9ea; --surface: #f9fafb; --bar: #fafbfc; --sidebar: #eef0f1;
   --field: #fff; --code: #fbfcfc; --readonly: #eef0f1; --line: #e3e5e7;
   --border: #dde0e2; --divider: #e8eaec; --text: #2b2d2f; --text2: #484b4e;
@@ -19,6 +23,9 @@
   --info: #5a7088; --info-bg: #e6eaef; --warn-fg: #9a7d3a; --warn-bg: #f0ead9;
 }
 html.dark {
+  /* 与 --surface/--field 的暗色取值同调：原生 checkbox 勾选态、选中高亮、自动填充底色随之转暗。
+     自定义的 ::-webkit-scrollbar 优先级更高，不受影响。 */
+  color-scheme: dark;
   /* 石墨薄雾·夜（调优版）：底色由近黑抬到石墨灰，拉开层级/描边差，
      语义色与强调色提亮，避免整体发黑、发闷、信息辨识度低。 */
   --page: #17191b; --surface: #23262a; --bar: #2a2e33; --sidebar: #1c1f22;

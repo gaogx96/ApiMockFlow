@@ -13,6 +13,8 @@ import { repairAndFormatJson, minifyJson } from '../../shared/json-format';
 import { parseJwtExpiry, humanizeDuration } from '../../shared/jwt';
 import { resolveDynamicVars, hasDynamicVars, decodeDynamicVars, DYNAMIC_VAR_TOKENS } from '../../shared/dynamic-vars';
 import { detectTimestamps, applyTimestamps, TsCandidate } from '../../shared/timestamp-detect';
+import { isImeComposing } from '../../shared/ime';
+import { splitWhitelist } from '../../shared/domain-filter';
 import { kickCompositorPresent } from '../compositor';
 // 纯逻辑与无状态子组件已抽到同级模块（行为逐字不变，见 ApiTester.helpers.ts / ApiTester.parts.tsx）。
 import {
@@ -78,6 +80,9 @@ export default function ApiTester({ onCreateRule, prefillRequest, prefillName, o
   const [syncingCookie, setSyncingCookie] = useState(false);
   const [showWhitelist, setShowWhitelist] = useState(false);
   const [whitelist, setWhitelist] = useState<string[]>([]);
+  // 白名单「刷新」的进行中与结果提示（点击后给即时反馈：图标旋转 + 一行结果文字）
+  const [sitesRefreshing, setSitesRefreshing] = useState(false);
+  const [sitesRefreshNote, setSitesRefreshNote] = useState('');
   // 「已打开过的网站」实时快照：白名单从这里勾选，而非手填（见 loadOpenedSites）。
   const [openedSites, setOpenedSites] = useState<string[]>([]);
   const tabScrollRef = useRef<HTMLDivElement>(null);
@@ -571,12 +576,32 @@ export default function ApiTester({ onCreateRule, prefillRequest, prefillName, o
     setWhitelist(list);
     chrome.storage.local.set({ authCaptureWhitelist: list });
   }
+  // 刷新结果提示：点击「刷新」后短暂显示，几秒后自动消失，避免只在列表没变化时「看不出点没点上」。
+  const sitesNoteTimerRef = useRef<number | null>(null);
+  function flashSitesNote(text: string) {
+    setSitesRefreshNote(text);
+    if (sitesNoteTimerRef.current !== null) window.clearTimeout(sitesNoteTimerRef.current);
+    sitesNoteTimerRef.current = window.setTimeout(() => {
+      sitesNoteTimerRef.current = null;
+      setSitesRefreshNote('');
+    }, 2600);
+  }
+  useEffect(() => () => {
+    if (sitesNoteTimerRef.current !== null) window.clearTimeout(sitesNoteTimerRef.current);
+  }, []);
   // 枚举当前所有标签页，取 http(s) 站点的域名作为可勾选项（无需 tabs 权限，
-  // <all_urls> host_permission 即可读到 tab.url）。这就是「已打开过的网站」实时快照。
-  function loadOpenedSites() {
+  // <all_urls> host_permission 即可读取 tab.url）。这就是「已打开过的网站」实时快照。
+  // notify=true 用于手动点「刷新」：显示旋转与结果提示；打开面板时的静默加载不打扰用户。
+  function loadOpenedSites(notify = false) {
+    if (notify) { setSitesRefreshing(true); setSitesRefreshNote(''); }
+    const settle = (note: string) => {
+      if (!notify) return;
+      setSitesRefreshing(false);
+      flashSitesNote(note);
+    };
     try {
       chrome.tabs.query({}, (tabs) => {
-        if (chrome.runtime.lastError) return; // 读不到就保持空清单，不打扰
+        if (chrome.runtime.lastError) { settle('读取失败'); return; } // 读不到就保持空清单，不打扰
         const set = new Set<string>();
         for (const t of tabs) {
           const u = t.url || '';
@@ -584,15 +609,23 @@ export default function ApiTester({ onCreateRule, prefillRequest, prefillName, o
           const d = cleanDomain(u);
           if (d) set.add(d);
         }
-        setOpenedSites([...set].sort());
+        const list = [...set].sort();
+        setOpenedSites(list);
+        settle(list.length ? `已刷新 · 发现 ${list.length} 个站点` : '未发现已打开的 http(s) 站点');
       });
-    } catch { /* tabs 不可用则保持空清单 */ }
+    } catch {
+      settle('读取失败');
+    }
   }
   // 勾选=加入白名单，取消勾选=移出；清空回到「抓全部」（后端 authCaptureWhitelist 空=全站）。
   function toggleSite(d: string) {
     if (whitelist.includes(d)) saveWhitelist(whitelist.filter(x => x !== d));
     else saveWhitelist([...whitelist, d]);
   }
+  // 白名单里哪些条目不生效（backend 逐条校验时丢弃）。之前是「任意一条非法 → 整条注册失败
+  // → 静默回退全站」，用户以为限定了实际没有；现在非法条目单独筛掉并在这里标红，
+  // 正常条目照常生效。splitWhitelist 与 background 用的是同一个纯函数，口径不会漂移。
+  const whitelistSplit = useMemo(() => splitWhitelist(whitelist), [whitelist]);
 
   async function sendRequest() {
     if (!tab.url.trim()) { updateTab('error', '请输入 URL'); return; }
@@ -928,7 +961,7 @@ export default function ApiTester({ onCreateRule, prefillRequest, prefillName, o
                   onChange={(e) => setNewGroupName(e.target.value)}
                   onClick={(e) => e.stopPropagation()}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter') { e.stopPropagation(); createGroupAndMove(item.id, newGroupName); }
+                    if (e.key === 'Enter' && !isImeComposing(e)) { e.stopPropagation(); createGroupAndMove(item.id, newGroupName); }
                     else if (e.key === 'Escape') { e.stopPropagation(); setCreatingGroupFor(null); setNewGroupName(''); }
                   }}
                   placeholder="新分组名称"
@@ -1017,7 +1050,7 @@ export default function ApiTester({ onCreateRule, prefillRequest, prefillName, o
                   onFocus={(e) => e.currentTarget.select()}
                   onBlur={(e) => { renameTab(t.id, e.currentTarget.value); setEditingTabId(null); }}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter') { renameTab(t.id, e.currentTarget.value); setEditingTabId(null); }
+                    if (e.key === 'Enter' && !isImeComposing(e)) { renameTab(t.id, e.currentTarget.value); setEditingTabId(null); }
                     else if (e.key === 'Escape') { setEditingTabId(null); }
                   }}
                   className="form-input min-w-0 flex-1 text-xs"
@@ -1065,7 +1098,7 @@ export default function ApiTester({ onCreateRule, prefillRequest, prefillName, o
             ref={urlInputRef}
             value={tab.url} onChange={e => { updateTab('url', e.target.value); syncQueryFromUrl(e.target.value); if (!tabs[activeIdx].name || tabs[activeIdx].name === '新请求') { const d = e.target.value.replace(/^https?:\/\//, '').split('/')[0]; if (d) updateTab('name', d); } }}
             onFocus={trackField({ kind: 'url' })}
-            onKeyDown={e => e.key === 'Enter' && sendRequest()}
+            onKeyDown={e => e.key === 'Enter' && !isImeComposing(e) && sendRequest()}
             className="form-input flex-1 text-xs" style={{ minWidth: 0, padding: '4px 8px', fontSize: 11 }} />
           <button onClick={sendRequest} disabled={tab.loading} className="btn-primary whitespace-nowrap">
             <Icon name="send" size={15} />{tab.loading ? '发送中...' : '发送'}
@@ -1159,7 +1192,7 @@ export default function ApiTester({ onCreateRule, prefillRequest, prefillName, o
           <div className="flex gap-1.5 items-center">
             <input type="text" placeholder="请求名称..."
               value={saveName} onChange={e => setSaveName(e.target.value)}
-              onKeyDown={e => { if (e.key === 'Enter') confirmSave(); if (e.key === 'Escape') setShowSaveDialog(false); }}
+              onKeyDown={e => { if (e.key === 'Enter' && !isImeComposing(e)) confirmSave(); if (e.key === 'Escape') setShowSaveDialog(false); }}
               className="form-input flex-1 text-xs" style={{ padding: '4px 6px', fontSize: 11 }}
               autoFocus />
             <button onClick={confirmSave} className="btn-primary">保存</button>
@@ -1171,7 +1204,7 @@ export default function ApiTester({ onCreateRule, prefillRequest, prefillName, o
               <>
                 <input type="text" placeholder="新分组名称..." autoFocus
                   value={saveNewGroup} onChange={e => setSaveNewGroup(e.target.value)}
-                  onKeyDown={e => { if (e.key === 'Enter') confirmSave(); if (e.key === 'Escape') { setSaveCreatingGroup(false); setSaveNewGroup(''); } }}
+                  onKeyDown={e => { if (e.key === 'Enter' && !isImeComposing(e)) confirmSave(); if (e.key === 'Escape') { setSaveCreatingGroup(false); setSaveNewGroup(''); } }}
                   className="form-input flex-1 text-xs" style={{ padding: '4px 6px', fontSize: 11 }} />
                 <button onClick={() => { setSaveCreatingGroup(false); setSaveNewGroup(''); }} className="btn-ghost p-1 text-xs" aria-label="取消新建分组" data-tip="取消新建分组"><Icon name="x" size={14} /></button>
               </>
@@ -1314,10 +1347,13 @@ export default function ApiTester({ onCreateRule, prefillRequest, prefillName, o
               <div className="mb-1.5 p-2 rounded-md border border-gray-200 dark:border-slate-700 bg-gray-50 dark:bg-slate-900">
                 <div className="flex items-center gap-1 mb-1.5">
                   <span className="text-xs text-gray-600 dark:text-gray-300 font-medium" style={{ fontSize: 11 }}>从已打开的网站中选择</span>
-                  <button onClick={loadOpenedSites}
-                    className="ml-auto inline-flex items-center gap-1 px-1.5 py-0.5 text-xs text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200"
-                    title="重新读取当前已打开的网站">
-                    <Icon name="refresh-cw" size={12} />刷新
+                  {sitesRefreshNote && (
+                    <span className="text-xs text-gray-400 dark:text-gray-500" style={{ fontSize: 10 }} role="status" aria-live="polite">{sitesRefreshNote}</span>
+                  )}
+                  <button onClick={() => loadOpenedSites(true)} disabled={sitesRefreshing}
+                    className="ml-auto inline-flex items-center gap-1 px-1.5 py-0.5 text-xs text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200 disabled:opacity-60 disabled:cursor-default"
+                    title="重新读取当前已打开的网站" aria-label="刷新已打开的网站列表">
+                    <Icon name="refresh-cw" size={12} className={sitesRefreshing ? 'animate-spin' : undefined} />{sitesRefreshing ? '读取中' : '刷新'}
                   </button>
                 </div>
                 <div className="text-xs text-gray-500 mb-1.5" style={{ fontSize: 10, lineHeight: 1.5 }}>
@@ -1336,14 +1372,19 @@ export default function ApiTester({ onCreateRule, prefillRequest, prefillName, o
                       </div>
                     );
                   }
+                  const invalidSet = new Set(whitelistSplit.invalid);
                   return (
                     <div className="flex flex-col gap-0.5 max-h-40 overflow-auto">
                       {sites.map(d => {
                         const checked = whitelist.includes(d);
+                        // 无效条目：仍然可勾/可取消（不拦操作），只是标红告知「这条没生效」，
+                        // 避免用户以为已经限定了范围、实际后台悄悄按全站抓取。
+                        const invalid = checked && invalidSet.has(d);
                         return (
                           <button key={d} onClick={() => toggleSite(d)}
                             className="flex items-center gap-1.5 px-1.5 py-1 rounded text-left hover:bg-white dark:hover:bg-slate-800"
-                            role="checkbox" aria-checked={checked} title={checked ? '取消监听该站点' : '仅监听该站点'}>
+                            role="checkbox" aria-checked={checked}
+                            title={invalid ? '该条目无法生成有效的匹配规则，已被忽略（不影响其它条目）' : (checked ? '取消监听该站点' : '仅监听该站点')}>
                             <span className={`inline-flex items-center justify-center w-3.5 h-3.5 rounded-sm border shrink-0 ${
                               checked
                                 ? 'bg-primary-500 border-primary-500 text-white'
@@ -1351,7 +1392,8 @@ export default function ApiTester({ onCreateRule, prefillRequest, prefillName, o
                             }`}>
                               {checked && <Icon name="check" size={10} />}
                             </span>
-                            <span className="text-xs truncate" style={{ fontSize: 11 }}>{d}</span>
+                            <span className={`text-xs truncate ${invalid ? 'text-red-500 dark:text-red-400' : ''}`} style={{ fontSize: 11 }}>{d}</span>
+                            {invalid && <Icon name="alert-triangle" size={11} className="text-red-500 shrink-0" aria-label="该条目无效" />}
                           </button>
                         );
                       })}
@@ -1359,7 +1401,11 @@ export default function ApiTester({ onCreateRule, prefillRequest, prefillName, o
                   );
                 })()}
                 <div className="text-xs text-gray-400 mt-1.5" style={{ fontSize: 10 }}>
-                  {whitelist.length === 0 ? '（当前：抓取所有站点）' : `（当前：仅抓 ${whitelist.length} 个所选站点）`}
+                  {whitelist.length === 0
+                    ? '（当前：抓取所有站点）'
+                    : whitelistSplit.invalid.length > 0
+                      ? `（当前：仅抓 ${whitelistSplit.valid.length} 个所选站点；${whitelistSplit.invalid.length} 条无效条目已忽略）`
+                      : `（当前：仅抓 ${whitelist.length} 个所选站点）`}
                 </div>
               </div>
             )}
@@ -1656,7 +1702,7 @@ export default function ApiTester({ onCreateRule, prefillRequest, prefillName, o
                             onFocus={(e) => e.currentTarget.select()}
                             onBlur={(e) => { renameSavedGroup(group.id, e.currentTarget.value); setEditingGroupId(null); }}
                             onKeyDown={(e) => {
-                              if (e.key === 'Enter') { renameSavedGroup(group.id, e.currentTarget.value); setEditingGroupId(null); }
+                              if (e.key === 'Enter' && !isImeComposing(e)) { renameSavedGroup(group.id, e.currentTarget.value); setEditingGroupId(null); }
                               else if (e.key === 'Escape') { setEditingGroupId(null); }
                             }}
                             className="form-input text-xs flex-1 min-w-0" style={{ padding: '1px 4px', fontSize: 11 }} />

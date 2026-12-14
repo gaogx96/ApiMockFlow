@@ -3,6 +3,7 @@ import Icon from '../components/Icon';
 import Select from '../components/Select';
 import { AppState, Rule, RuleGroup, MATCH_TYPE_LABELS, ACTION_TYPE_LABELS } from '../../shared/types';
 import { showToast, showConfirm } from '../../shared/toast';
+import { isImeComposing } from '../../shared/ime';
 import { kickCompositorPresent } from '../compositor';
 
 interface Props {
@@ -478,7 +479,8 @@ function RuleList({ state, onRefresh, onEditRule }: Props) {
                       onFocus={(e) => e.currentTarget.select()}
                       onChange={(e) => setEditingGroupName(e.target.value)}
                       onKeyDown={(e) => {
-                        if (e.key === 'Enter') { e.preventDefault(); commitRenameGroup(); }
+                        // 中文输入时按 Enter 是在选候选词，不能拿去提交重命名（见 shared/ime.ts）
+                        if (e.key === 'Enter' && !isImeComposing(e)) { e.preventDefault(); commitRenameGroup(); }
                         else if (e.key === 'Escape') { e.preventDefault(); setEditingGroupId(null); }
                       }}
                       onBlur={commitRenameGroup}
