@@ -192,6 +192,9 @@ body.panel-window {
   align-items: center;
   justify-content: center;
   box-sizing: border-box;
+  /* 三位数（最大 500）不再截断成 99+，宽度随之增加。不设 nowrap 会让
+     「500」在 15px 宽度里换行成一个数字一行。 */
+  white-space: nowrap;
 }
 
 /* ========== Header 设置菜单（主题 / 角标 / 独立窗口） ========== */
@@ -526,6 +529,23 @@ html.dark select.form-select {
   white-space: nowrap;
 }
 .select-trigger .select-chev { color: var(--faint); flex: none; }
+
+/* 紧凑变体：用于日志页工具栏的筛选下拉。
+   标准 .select-trigger 用 space-between 把文字与箭头推到两端，66px 宽的框里
+   中间会留一大片空白，看起来"框很宽但字很少"。这里改成内容整体左对齐、
+   箭头紧跟文字，框宽即内容宽，没有多余留白。 */
+.select-trigger.compact {
+  min-height: 28px;
+  padding: 0 7px;
+  gap: 3px;
+  font-size: 11px;
+  border-radius: 7px;
+  justify-content: flex-start;
+}
+.select-trigger.compact .select-value {
+  flex: 0 1 auto;      /* 不撑满，按内容宽度；放不下才收缩省略 */
+  min-width: 0;
+}
 /* plain：动作标题式内联下拉，无边框透明底 */
 .select-trigger.plain {
   min-height: 0;
@@ -555,6 +575,90 @@ html.dark select.form-select {
 .select-menu .menu-item.active { background: var(--hover); }
 .select-menu .menu-item[aria-selected="true"] { color: var(--accent-fg); font-weight: 500; }
 .select-menu .select-opt-check { color: var(--accent); flex: none; }
+
+/* ========== 多选下拉（MultiSelect） ==========
+   外观与 Select 同源：同一套 .select-trigger / .select-menu。
+   这里只补「复选框 + 分面计数 + 全选/全不选」这三处多选特有的结构。 */
+.select-trigger.icon-only {
+  min-height: 0;
+  padding: 0;
+  width: 32px;
+  height: 32px;
+  justify-content: center;
+  background: var(--field);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  color: var(--muted);
+}
+.select-trigger.icon-only:hover { border-color: var(--accent); color: var(--text2); }
+.select-trigger.icon-only[data-open] { border-color: var(--accent); }
+/* 多选/图标触发器的「非默认」高亮：唯一一种选中表达（accent 浅底 + accent 边框） */
+.select-trigger.on,
+.select-trigger.icon-only.on {
+  background: var(--accent-bg);
+  color: var(--accent-fg);
+  border-color: var(--accent);
+}
+
+.multi-menu { min-width: 170px; }
+.multi-menu .menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  justify-content: flex-start;
+}
+.multi-menu .menu-item[aria-selected="true"] { color: var(--text); font-weight: 500; }
+.multi-box {
+  width: 13px; height: 13px; flex: none;
+  display: grid; place-items: center;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: var(--field);
+  color: var(--on-accent);
+}
+.multi-item[aria-selected="true"] .multi-box {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.multi-menu .select-opt-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.multi-count { font-size: 10.5px; color: var(--faint); font-family: 'Space Mono', Consolas, monospace; flex: none; }
+.multi-foot {
+  display: flex; justify-content: space-between; gap: 8px;
+  margin-top: 4px; padding: 5px 8px 3px;
+  border-top: 1px solid var(--line);
+}
+.multi-foot button { font-size: 11px; color: var(--accent-fg); }
+.multi-foot button:hover { text-decoration: underline; }
+
+/* ========== 日志 diff（LCS 逐行比对） ==========
+   左侧竖线用 --accent 实色：此前用 accent-bg（浅底色）画 2px 线几乎看不见。 */
+.diff-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.diff-pane {
+  min-width: 0; overflow: hidden;
+  border: 1px solid var(--border); border-radius: 6px;
+  background: var(--code);
+}
+.diff-pane-h {
+  padding: 3px 8px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bar);
+  font-size: 10px; color: var(--faint);
+}
+.diff-code {
+  margin: 0; padding: 5px 0;
+  overflow-x: auto;
+  font: 10.5px/17px 'Space Mono', Consolas, monospace;
+}
+.diff-lines { display: inline-block; min-width: 100%; }
+.diff-ln { display: block; min-height: 17px; padding: 0 8px; white-space: pre; }
+/* 用 +/- 前缀表达增删，不只靠底色（色盲可用） */
+.diff-ln::before { content: ""; display: inline-block; width: 11px; color: var(--faint); }
+.diff-ln.del { background: color-mix(in srgb, var(--err) 13%, transparent); }
+.diff-ln.del::before { content: "-"; color: var(--err); font-weight: 700; }
+.diff-ln.add { background: color-mix(in srgb, var(--ok) 15%, transparent); }
+.diff-ln.add::before { content: "+"; color: var(--ok); font-weight: 700; }
+.diff-ln.pad { background: color-mix(in srgb, var(--text) 4%, transparent); }
+.diff-note { font-size: 10px; color: var(--faint); line-height: 1.6; margin-top: 5px; }
 
 /* URL 悬浮提示：高对比浮层（不用 .bg-slate-900 桥接，避免浅色下被覆写成浅底导致白字看不清） */
 .url-tooltip { background: #23272c; color: #f2f4f6; }

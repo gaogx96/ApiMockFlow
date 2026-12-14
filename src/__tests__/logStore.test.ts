@@ -50,15 +50,15 @@ describe('appendLog / getAllLogs / countLogs', () => {
   });
 });
 
-describe('淘汰：条数上限 200', () => {
-  it('追加 205 条后稳定在 200，最旧被删、最新保留', async () => {
-    for (let i = 0; i < 205; i++) {
+describe('淘汰：条数上限 500', () => {
+  it('追加 505 条后稳定在 500，最旧被删、最新保留', async () => {
+    for (let i = 0; i < 505; i++) {
       await logStore.appendLog({ url: 'u' + i, method: 'GET', timestamp: i, _bytes: 10 });
     }
-    expect(await logStore.countLogs()).toBe(200);
+    expect(await logStore.countLogs()).toBe(500);
     const all = await logStore.getAllLogs();
-    expect(all.length).toBe(200);
-    expect(all[0].url).toBe('u204');          // 最新在最前
+    expect(all.length).toBe(500);
+    expect(all[0].url).toBe('u504');          // 最新在最前
     expect(all[all.length - 1].url).toBe('u5'); // u0..u4 共 5 条被淘汰
   });
 });
@@ -71,6 +71,36 @@ describe('淘汰：总字节上限 32MB（整条淘汰，不截断单条 body）
     const all = await logStore.getAllLogs();
     expect(all.map((e) => e.url)).toEqual(['new']); // old 被淘汰
     expect(await logStore.countLogs()).toBe(1);
+  });
+});
+
+describe('getLogsSince（增量读取）', () => {
+  it('只返回 seq 大于游标的条目，newest-first', async () => {
+    for (let i = 0; i < 5; i++) await logStore.appendLog({ url: 'u' + i, method: 'GET', timestamp: i, _bytes: 10 });
+    const all = await logStore.getAllLogs();
+    const midSeq = all[2].seq; // u2 的 seq（newest-first 的第三个）
+    const since = await logStore.getLogsSince(midSeq);
+    expect(since.map((e: any) => e.url)).toEqual(['u4', 'u3']);
+  });
+
+  it('游标为最新时返回空', async () => {
+    for (let i = 0; i < 3; i++) await logStore.appendLog({ url: 'u' + i, method: 'GET', timestamp: i });
+    const all = await logStore.getAllLogs();
+    expect(await logStore.getLogsSince(all[0].seq)).toEqual([]);
+  });
+
+  it('游标 0（尚未持有任何日志的基线）返回全部', async () => {
+    for (let i = 0; i < 3; i++) await logStore.appendLog({ url: 'u' + i, method: 'GET', timestamp: i });
+    const since = await logStore.getLogsSince(0);
+    expect(since.length).toBe(3);
+    expect(since[0].url).toBe('u2'); // 仍是 new→old
+  });
+
+  it('读出的条目自带 seq（调用方据此推进游标）', async () => {
+    await logStore.appendLog({ url: 'a', method: 'GET', timestamp: 1 });
+    const all = await logStore.getAllLogs();
+    expect(typeof all[0].seq).toBe('number');
+    expect(all[0].seq).toBeGreaterThan(0);
   });
 });
 

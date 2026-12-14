@@ -144,6 +144,30 @@ export function repairJson(input: string): string {
   return out;
 }
 
+// ===== 展示用格式化（只读，不修复、不改值）=====
+// 用途：日志详情里把压缩成一行的 JSON 展开成多行，既方便肉眼读，也是行级 diff 生效的前提
+// （按行做集合比对，单行 JSON 会让「整个 body 全红/全绿」，看不出改了哪个字段）。
+//
+// 刻意区别于 repairAndFormatJson：
+//   - 只做严格 JSON.parse，**不跑修复器**。这是查看别人服务器返回的原始内容，
+//     擅自「修复」会让展示与真实字节不一致，排障时反而误导。
+//   - 失败时原样返回，不报错——非 JSON 的 body（HTML、纯文本、XML）正常存在。
+//   - 超过体积阈值不格式化：几 MB 的单行文本展开成几十万行会卡死渲染。
+export const DISPLAY_FORMAT_MAX_CHARS = 200_000; // ~200 字符 / 行 × 1 万行以内
+
+export function formatJsonForDisplay(input: string | undefined): { text: string; formatted: boolean } {
+  const s = input ?? '';
+  if (!s || s.length > DISPLAY_FORMAT_MAX_CHARS) return { text: s, formatted: false };
+  // 快速排除：trim 后不以 { 或 [ 开头的几乎不可能是 JSON，省掉一次 parse 尝试。
+  const head = s.trimStart()[0];
+  if (head !== '{' && head !== '[') return { text: s, formatted: false };
+  try {
+    return { text: JSON.stringify(JSON.parse(s), null, 2), formatted: true };
+  } catch {
+    return { text: s, formatted: false };
+  }
+}
+
 // 组合「原因 + 位置 + 上下文片段」的中文报错。
 export function jsonErrorMessage(e: unknown, src: string): string {
   const raw = e instanceof Error ? e.message : String(e);

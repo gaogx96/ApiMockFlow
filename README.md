@@ -117,7 +117,7 @@ src/
 - SSRF 防护：API 测试器拦截 IPv4/IPv6 私有地址
 - 安全 Header 保护：CSP、HSTS、Set-Cookie 等不可被规则移除
 - 导入校验：规则数量限制、字段校验、injectScript 自动剥离
-- 响应体口径：拦截日志单条 body 完整保留（10MB 上限），单条日志投递上限 16MB、日志总量 32MB（超限从最旧整条淘汰，绝不截断单条 body）；API 测试响应展示 100KB 截断，已保存请求的响应持久化 2MB 上限（超限只存截断标记）
+- 响应体口径：拦截日志单条 body 完整保留（10MB 上限），单条日志投递上限 16MB、日志总量 32MB（500 条或 32MB 任一超限即从最旧整条淘汰，绝不截断单条 body）；API 测试响应展示 100KB 截断，已保存请求的响应持久化 2MB 上限（超限只存截断标记）
 - 生产构建：主包 esbuild 压缩、sourcemap 关闭、console 已清理；`interceptor.js` 为独立构建，刻意保留未压缩（`minify: false`），以便与冻结基准 `interceptor.golden.js` 逐行 diff
 
 ---

@@ -10,7 +10,7 @@ import ErrorBoundary from './ErrorBoundary';
 const ApiTester = lazy(() => import('./pages/ApiTester'));
 const NetworkLog = lazy(() => import('./pages/NetworkLog'));
 import Tooltip from './components/Tooltip';
-import { showConfirm } from '../shared/toast';
+import { showConfirm, showToast } from '../shared/toast';
 
 export type Page = 'list' | 'editor' | 'apitest' | 'networklog';
 
@@ -174,6 +174,14 @@ export default function App() {
     setPage('editor');
   }, []);
 
+  // 从日志详情点规则名 → 打开该规则的编辑器。按 id 在最新 state 里查，
+  // 找不到（规则已被删除，但日志还留着）就提示一下，不静默跳空编辑器。
+  const handleOpenRuleById = useCallback((ruleId: string) => {
+    const rule = state.rules.find((r) => r.id === ruleId);
+    if (!rule) { showToast('该规则已被删除（日志是历史记录）', 'warning'); return; }
+    handleEditRule(rule);
+  }, [state.rules, handleEditRule]);
+
   const handleCreateFromLog = (prefill: Partial<RuleMatch>) => {
     setEditingRule(null);
     setCreateRuleContext(null);
@@ -323,7 +331,7 @@ export default function App() {
           setEditorNonce(n => n + 1);
           setPage('editor');
         }} />}
-        {page === 'networklog' && <NetworkLog onCreateRule={handleCreateRuleFromLog} onOpenRequest={handleOpenRequest} onReplay={handleReplay} onClear={() => setLogCount(0)} observeEnabled={state.observeEnabled === true} observeResourceTypes={state.observeResourceTypes || ['fetch', 'xmlhttprequest']} onObserveChange={handleObserveChange} />}
+        {page === 'networklog' && <NetworkLog onCreateRule={handleCreateRuleFromLog} onOpenRequest={handleOpenRequest} onReplay={handleReplay} onOpenRule={handleOpenRuleById} onClear={() => setLogCount(0)} observeEnabled={state.observeEnabled === true} observeResourceTypes={state.observeResourceTypes || ['fetch', 'xmlhttprequest']} onObserveChange={handleObserveChange} />}
         </Suspense>
         </ErrorBoundary>
       </main>
@@ -353,7 +361,9 @@ export default function App() {
         >
           <Icon name="activity" size={18} />
           <span className="nav-label">日志</span>
-          {logCount > 0 && <span className="nav-badge">{logCount > 99 ? '99+' : logCount}</span>}
+          {/* 角标显示真实条数（上限 500，见 logStore.MAX_ENTRIES），不再截成 99+：
+              日志页的上限已经提到 500，显示 99+ 会让用户误以为工具只留了 100 条。 */}
+          {logCount > 0 && <span className="nav-badge">{logCount}</span>}
         </button>
       </nav>
       <Tooltip />

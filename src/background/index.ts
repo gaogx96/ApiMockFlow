@@ -1,5 +1,5 @@
 // ===== ApiMockFlow Background Service Worker =====
-import { appendLog, getAllLogs, countLogs, clearAll, clearScope, migrateFromStorageOnce } from './logStore';
+import { appendLog, getAllLogs, getLogsSince, countLogs, clearAll, clearScope, migrateFromStorageOnce } from './logStore';
 import { isAuthFresh as isAuthFreshShared } from '../shared/auth-freshness';
 import { buildFilterUrls } from '../shared/domain-filter';
 
@@ -485,6 +485,30 @@ chrome.windows.onRemoved.addListener((closedId) => {
 let logWriteQueue: Promise<unknown> = Promise.resolve();
 let historyWriteQueue: Promise<unknown> = Promise.resolve();
 let observeWriteQueue: Promise<unknown> = Promise.resolve();
+
+// ===== 日志来源标签页 =====
+// 短时缓存 tabId → title，避免同一页面的一连串请求都各查一次 chrome.tabs.get。
+// 短 TTL（5s）是因为标签页标题会随页面导航变化；缓存仅用于给观察日志补标题，
+// 过期顶多显示一个稍旧的标题，不影响正确性。
+const TAB_TITLE_TTL_MS = 5000;
+const tabTitleCache = new Map<number, { title: string; at: number }>();
+function getTabTitle(tabId: number): Promise<string | undefined> {
+  const hit = tabTitleCache.get(tabId);
+  if (hit && Date.now() - hit.at < TAB_TITLE_TTL_MS) return Promise.resolve(hit.title);
+  return new Promise((resolve) => {
+    try {
+      chrome.tabs.get(tabId, (tab) => {
+        // 标签页已关闭时 lastError 会置位，读 tab 会抛——统一吞掉，标题缺失不影响日志本身。
+        const title = !chrome.runtime.lastError && typeof tab?.title === 'string' ? tab.title : '';
+        if (title) tabTitleCache.set(tabId, { title, at: Date.now() });
+        resolve(title || undefined);
+      });
+    } catch { resolve(undefined); }
+  });
+}
+// 标签页关闭时清掉缓存，避免 tabId 复用后显示到另一个页面的标题。
+chrome.tabs.onRemoved.addListener((tabId) => { tabTitleCache.delete(tabId); });
+
 // 单条日志的序列化上限。内容脚本全站注入，任意页面都能伪造 APII_LOG → LOG_SAVE
 // 投递任意大字符串。合法拦截日志由 interceptor 侧按 LOG_BODY_LIMIT 截断，正常远小于此；
 // 超限者判定为滥用/异常，直接拒收，避免一条超大 entry 撑爆存储或拖垮每次写入的 stringify。
@@ -492,6 +516,8 @@ const MAX_LOG_ENTRY_BYTES = 16 * 1024 * 1024;
 
 // LOG_SAVE 落盘前的净化：只保留已知顶层字段（丢弃页面伪造的多余键），并做基本类型校验。
 // 不做敏感头脱敏（本工具为个人调试用途，需要保留完整头/体供复制排障）。
+// 注意 tabId/tabTitle 不在白名单里：它们由 background 从 sender 侧补写，不接受页面/内容脚本自报，
+// 否则页面可以伪造任意 tabId 把日志嫁祸到别的标签页。见 LOG_SAVE 处理器。
 const LOG_ENTRY_KEYS = new Set([
   'id', 'timestamp', 'url', 'method', 'ruleIds', 'ruleNames',
   'originalRequest', 'modifiedRequest', 'originalResponse', 'modifiedResponse',
@@ -563,13 +589,16 @@ chrome.storage.onChanged.addListener((changes, area) => {
 chrome.webRequest.onCompleted.addListener((details) => {
   const resourceType = WEB_REQUEST_TYPE_MAP[details.type];
   if (!resourceType || !/^https?:\/\//i.test(details.url)) return;
+  // 来源标签页在事件里就有（details.tabId，可能为 -1 表示非标签页发起），与 LOG_SAVE 走 sender
+  // 一样补进条目，保证两类日志的来源筛选口径一致。标题要异步查，不阻塞写入。
+  const tabId = typeof details.tabId === 'number' && details.tabId >= 0 ? details.tabId : undefined;
   observeStateReady.then((st) => {
     if (!st.globalEnabled || !st.observeEnabled || !st.observeResourceTypes.includes(resourceType)) return;
     const responseHeaders: Record<string, string> = {};
     for (const header of details.responseHeaders || []) {
       if (header.name) responseHeaders[header.name] = header.value || '';
     }
-    const log = {
+    const log: Record<string, any> = {
       id: `wr-${details.requestId}-${Date.now()}`,
       timestamp: Date.now(), url: details.url, method: details.method,
       ruleIds: [], ruleNames: [],
@@ -579,8 +608,15 @@ chrome.webRequest.onCompleted.addListener((details) => {
       modifiedResponse: undefined,
       cancelled: false, delayed: false, delayMs: 0,
       kind: 'observed', resourceType,
+      ...(tabId !== undefined ? { tabId } : {}),
     };
-    logWriteQueue = logWriteQueue.then(() => appendLog(log));
+    logWriteQueue = logWriteQueue.then(async () => {
+      if (tabId !== undefined) {
+        const title = await getTabTitle(tabId);
+        if (title) log.tabTitle = title;
+      }
+      await appendLog(log);
+    });
   }).catch(() => {});
 // Do not restrict `types` here. Some Chrome versions reject an entire listener
 // registration when a newer webRequest type is unavailable, which silently left
@@ -942,12 +978,31 @@ chrome.runtime.onMessage.addListener((msg: any, _sender: any, sendResponse: any)
     if (!msg.payload) { return false; }
     const entry = sanitizeLogEntry(msg.payload);
     if (!entry) { sendResponse({ ok: false }); return false; }
+    // 来源标签页：只从 sender 侧取，不接受 payload 自报（sanitizeLogEntry 已把这两个键挡在外面），
+    // 否则页面可以伪造 tabId 让日志「嫁祸」到别的标签页。sender.tab 只在内容脚本发来的消息里存在；
+    // 扩展页（弹窗）发来的消息没有 tab，保持 undefined。
+    // title 不需要额外权限：manifest 的 <all_urls> host permission 足以读取匹配标签页的标题。
+    if (_sender?.tab?.id != null) {
+      entry.tabId = _sender.tab.id;
+      if (typeof _sender.tab.title === 'string') entry.tabTitle = _sender.tab.title;
+    }
     // 串行化各写操作，避免近同时的 请求/响应 日志相互覆盖。追加到 IndexedDB（logStore）。
     logWriteQueue = logWriteQueue.then(() => appendLog(entry));
     logWriteQueue.then(() => sendResponse({ ok: true })).catch(() => sendResponse({ ok: false }));
     return true;
   }
   if (t === 'LOG_GET') { getAllLogs().then(sendResponse); return true; }
+  // 增量读取：返回 { entries, count }。entries 只含 seq > afterSeq 的新日志（newest-first）。
+  // count 是当前总条数——调用方据此判断是否有旧条目被 500 条上限淘汰：只增不减时
+  // count === 本地条数 + entries.length；否则（发生淘汰或清空）说明增量不足以维持一致视图，
+  // 调用方应退回 LOG_GET 全量重建。
+  if (t === 'LOG_GET_SINCE') {
+    const afterSeq = typeof msg.payload?.afterSeq === 'number' ? msg.payload.afterSeq : -1;
+    Promise.all([getLogsSince(afterSeq), countLogs()])
+      .then(([entries, count]) => sendResponse({ entries, count }))
+      .catch(() => sendResponse({ entries: [], count: 0 }));
+    return true;
+  }
   if (t === 'LOG_COUNT') { countLogs().then((n) => sendResponse(n)); return true; }
   if (t === 'LOG_CLEAR') {
     logWriteQueue = logWriteQueue.then(() => clearAll());

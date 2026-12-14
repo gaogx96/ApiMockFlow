@@ -84,6 +84,10 @@ export interface InterceptedRequest {
   warnings?: string[];
   kind?: 'rule-applied' | 'rule-cancelled' | 'rule-error' | 'observed' | 'replay';
   resourceType?: string;
+  /** 来源标签页 id。由 background 从 sender / webRequest details 侧补写，页面无法伪造。 */
+  tabId?: number;
+  /** 来源标签页标题（写入时快照，标签页关闭后仍可读）。 */
+  tabTitle?: string;
 }
 
 export interface CreateRuleContext {
@@ -114,6 +118,7 @@ export type MessageType =
   | 'API_SAVED_DELETE'
   | 'LOG_SAVE'
   | 'LOG_GET'
+  | 'LOG_GET_SINCE'
   | 'LOG_COUNT'
   | 'LOG_CLEAR'
   | 'LOG_CLEAR_SCOPE';

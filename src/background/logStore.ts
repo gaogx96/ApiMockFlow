@@ -13,8 +13,11 @@ const STORE = 'logs';        // keyPath 'seq' 自增；seq 越大越新
 const META = 'meta';         // 存 { k:'stats', count, totalBytes }，供裁剪与计数 O(1) 判定
 const META_KEY = 'stats';
 
-// 上限与原 background/index.ts 一致：200 条 / 总量 32MB。单条 body 完整保留，绝不截断。
-const MAX_ENTRIES = 200;
+// 上限：500 条 / 总量 32MB。单条 body 完整保留，绝不截断。
+// 条数取 500 而非原 200：开了观察模式记录 script/image 等静态资源后，一个普通后台页
+// 就有 100+ 条，200 条只够两三个页面，规则日志容易被挤掉。总字节上限仍是真正的瓶颈
+// （32MB），调高条数不会让存储无界增长——超出时仍从最旧整条淘汰。
+const MAX_ENTRIES = 500;
 const MAX_TOTAL_BYTES = 32 * 1024 * 1024;
 
 // 与原 logEntryBytes 同口径：UTF-16 近似字节数。
@@ -95,7 +98,7 @@ async function bumpRevNow(): Promise<void> {
   } catch { /* 同上 */ }
 }
 
-// 追加单条日志，并按「条数 200 + 总量 32MB」双上限从最旧整条淘汰（绝不截断单条 body）。
+// 追加单条日志，并按「条数 500 + 总量 32MB」双上限从最旧整条淘汰（绝不截断单条 body）。
 export async function appendLog(entry: any): Promise<void> {
   const bytes = entryBytes(entry);
   const db = await openDB();
@@ -148,8 +151,29 @@ export async function getAllLogs(): Promise<any[]> {
   });
 }
 
-export async function countLogs(): Promise<number> {
+// 增量读取：只返回 seq > afterSeq 的条目，newest-first。
+// 用途：弹窗已持有 [0..afterSeq] 的日志时，自动刷新只需拉新增的那几条，而不是每次
+// 全表游标扫描 + 结构化克隆最多 500 条 / 32MB。用 IDBKeyRange.lowerBound(afterSeq, true)
+// 直接跳到目标区间，读取代价与实际增量成正比。
+//
+// 注意：只靠增量无法感知「淘汰」——旧条目可能因 500 条上限被删，而增量里看不出来。
+// 故调用方仍需配合 totalCount 判断是否需要回退到 getAllLogs 全量重建（见 LOG_GET_SINCE）。
+export async function getLogsSince(afterSeq: number): Promise<any[]> {
   const db = await openDB();
+  return new Promise<any[]>((resolve, reject) => {
+    const tx = db.transaction(STORE, 'readonly');
+    const out: any[] = [];
+    const range = IDBKeyRange.lowerBound(afterSeq, true); // exclusive：> afterSeq
+    const cur = tx.objectStore(STORE).openCursor(range, 'prev');
+    cur.onsuccess = () => {
+      const c = cur.result;
+      if (c) { out.push(c.value); c.continue(); } else resolve(out);
+    };
+    cur.onerror = () => reject(cur.error);
+  });
+}
+
+export async function countLogs(): Promise<number> {  const db = await openDB();
   return new Promise<number>((resolve) => {
     const tx = db.transaction(META, 'readonly');
     const g = tx.objectStore(META).get(META_KEY);

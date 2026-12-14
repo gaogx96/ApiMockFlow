@@ -8,6 +8,9 @@ import { Highlight, countMatches, useMatchNav } from '../components/search';
 import { InterceptedRequest, RuleMatch, CreateRuleContext } from '../../shared/types';
 import { ApiRequest } from '../../shared/api-types';
 import { parseMultipartBody } from '../../shared/import-parser';
+import { formatJsonForDisplay } from '../../shared/json-format';
+import { sideBySideDiff, LCS_CELL_LIMIT, DiffLine } from '../../shared/diff';
+import MultiSelect from '../components/MultiSelect';
 import { showConfirm, showToast } from '../../shared/toast';
 
 interface Props {
@@ -17,14 +20,36 @@ interface Props {
   onObserveChange: (enabled: boolean, resourceTypes: string[]) => void;
   onOpenRequest: (request: ApiRequest, name: string) => void;
   onReplay: (request: ApiRequest, name: string) => void;
+  /** 点击日志里命中的规则名 → 打开该规则的编辑器（参数为 rule id）。 */
+  onOpenRule?: (ruleId: string) => void;
   onClear: () => void;
 }
 
-export default function NetworkLog({ onCreateRule, observeEnabled, observeResourceTypes, onObserveChange, onOpenRequest, onReplay, onClear }: Props) {
+// 资源类型枚举：**抓取类型**（观察模式记录哪些）与**筛选类型**（日志页只看哪些）
+// 共用这一份定义，避免「抓了却筛不到」。与 background 的 observeResourceTypes 同源。
+const RESOURCE_TYPES = [
+  { id: 'fetch', label: 'Fetch' },
+  { id: 'xmlhttprequest', label: 'XHR' },
+  { id: 'document', label: 'Document' },
+  { id: 'script', label: 'Script' },
+  { id: 'stylesheet', label: 'Stylesheet' },
+  { id: 'image', label: 'Image' },
+  { id: 'font', label: 'Font' },
+  { id: 'media', label: 'Media' },
+  { id: 'other', label: 'Other' },
+] as const;
+
+export default function NetworkLog({ onCreateRule, observeEnabled, observeResourceTypes, onObserveChange, onOpenRequest, onReplay, onOpenRule, onClear }: Props) {
   const [logs, setLogs] = useState<InterceptedRequest[]>([]);
   const [search, setSearch] = useState('');
   const [filterMethod, setFilterMethod] = useState('');
   const [filterResourceType, setFilterResourceType] = useState('');
+  // 搜索范围：仅 URL（默认）/ 也搜请求体与响应体。
+  const [searchBody, setSearchBody] = useState(false);
+  // 按来源标签页筛选：'' = 全部；数字 = 某个 tabId。
+  const [filterTabId, setFilterTabId] = useState<number | ''>('');
+  // 按状态码段筛选：'' = 全部；'2xx'~'5xx'/'none'。
+  const [filterStatus, setFilterStatus] = useState<'' | '2xx' | '3xx' | '4xx' | '5xx' | 'none'>('');
   const [logScope, setLogScope] = useState<'observed' | 'rule'>('observed');
   const [expandedId, setExpandedId] = useState<string | null>(null);
   // 自动刷新按视图各自独立：观察日志、规则日志分别记忆开/关，互不联动。
@@ -159,8 +184,8 @@ export default function NetworkLog({ onCreateRule, observeEnabled, observeResour
 
   // 复制该请求的全部信息（请求原始/修改后 + 响应原始/修改后 + 元信息），供反馈/排障整段粘贴
   const copyLogAll = (log: InterceptedRequest) => {
-    const rq = reqStrings(log);
-    const rs = respStrings(log);
+    const rq = reqStrings(log, false);
+    const rs = respStrings(log, false);
     const lines: string[] = [];
     lines.push(`时间: ${formatTime(log.timestamp)}`);
     lines.push(`方法: ${log.method}`);
@@ -200,12 +225,80 @@ export default function NetworkLog({ onCreateRule, observeEnabled, observeResour
   const observedLogs = logs.filter(log => isObservedLog(log) && withinCap(log, 'observed'));
   const ruleLogs = logs.filter(log => !isObservedLog(log) && withinCap(log, 'rule'));
   const scopedLogs = logScope === 'observed' ? observedLogs : ruleLogs;
+
+  // body 搜索的单条扫描上限：日志单条 body 可达 10MB，500 条全扫会卡死主线程。
+  // 超过上限只搜前 256KB（关键字绝大多数在 body 前段），并在底部如实提示。
+  const BODY_SEARCH_MAX_CHARS = 256 * 1024;
+  const bodySearchTruncated = (log: InterceptedRequest): boolean =>
+    [log.originalRequest.body, log.modifiedRequest.body,
+     log.originalResponse?.body, log.modifiedResponse?.body]
+      .some(p => !!p && p.length > BODY_SEARCH_MAX_CHARS);
+  const bodyMatches = (log: InterceptedRequest, q: string): boolean => {
+    const needle = q.toLowerCase();
+    for (const p of [log.originalRequest.body, log.modifiedRequest.body,
+                     log.originalResponse?.body, log.modifiedResponse?.body]) {
+      if (!p) continue;
+      const seg = p.length > BODY_SEARCH_MAX_CHARS ? p.slice(0, BODY_SEARCH_MAX_CHARS) : p;
+      if (seg.toLowerCase().includes(needle)) return true;
+    }
+    return false;
+  };
+
+  // 来源标签页选项：从当前视图现取。必须基于 scopedLogs（未经 tab 筛选），
+  // 否则一旦选中某个标签页，选项只剩它自己，「全部」就回不去了。
+  const tabOptions = useMemo(() => {
+    const seen = new Map<number, string>();
+    for (const log of scopedLogs) {
+      if (log.tabId === undefined) continue;
+      if (!seen.has(log.tabId)) seen.set(log.tabId, log.tabTitle || `标签页 ${log.tabId}`);
+    }
+    return [...seen.entries()].map(([id, title]) => ({ value: String(id), label: title }));
+  }, [scopedLogs]);
+  // 选中项已无日志时补占位，避免 Select 渲染空白（不标红、不自动清筛选）。
+  const filterTabMissing = filterTabId !== '' && !tabOptions.some(o => o.value === String(filterTabId));
+
+  const statusOf = (log: InterceptedRequest): number | undefined =>
+    log.modifiedResponse?.status ?? log.originalResponse?.status;
+  const statusBucket = (log: InterceptedRequest): '2xx' | '3xx' | '4xx' | '5xx' | 'none' => {
+    const s = statusOf(log);
+    if (!s) return 'none';
+    if (s >= 500) return '5xx';
+    if (s >= 400) return '4xx';
+    if (s >= 300) return '3xx';
+    if (s >= 200) return '2xx';
+    return '5xx';
+  };
+
   const filtered = scopedLogs.filter((log) => {
-    const matchSearch = !search || log.url.toLowerCase().includes(search.toLowerCase());
+    const matchSearch = !search
+      || log.url.toLowerCase().includes(search.toLowerCase())
+      || (searchBody && bodyMatches(log, search));
     const matchMethod = !filterMethod || log.method === filterMethod;
     const matchResourceType = !filterResourceType || log.resourceType === filterResourceType;
-    return matchSearch && matchMethod && matchResourceType;
+    // 历史日志没有 tabId，只在「全部」下可见，不会被某个标签页筛掉。
+    const matchTab = filterTabId === '' || log.tabId === filterTabId;
+    const matchStatus = filterStatus === '' || statusBucket(log) === filterStatus;
+    return matchSearch && matchMethod && matchResourceType && matchTab && matchStatus;
   });
+  const anyBodyTruncated = searchBody && !!search && scopedLogs.some(bodySearchTruncated);
+
+  // 状态码分段选项：只列当前视图里出现的分段，带条数。
+  const statusOptions = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const log of scopedLogs) counts[statusBucket(log)] = (counts[statusBucket(log)] || 0) + 1;
+    const labels: Record<string, string> = { '2xx': '2xx', '3xx': '3xx', '4xx': '4xx', '5xx': '5xx', none: '无状态' };
+    return (['2xx', '3xx', '4xx', '5xx', 'none'] as const)
+      .filter(b => counts[b])
+      .map(b => ({ value: b, label: `${labels[b]} (${counts[b]})` }));
+  }, [scopedLogs]);
+
+  const activeFilterCount =
+    (filterMethod ? 1 : 0) + (filterStatus ? 1 : 0) + (filterTabId !== '' ? 1 : 0) +
+    (filterResourceType ? 1 : 0) + (search ? 1 : 0);
+  const resetFilters = () => {
+    setSearch(''); setFilterMethod(''); setFilterStatus('');
+    setFilterTabId(''); setFilterResourceType('');
+  };
 
   const resourceTypes = Array.from(new Set(observedLogs.map(log => log.resourceType).filter((type): type is string => !!type)));
   const resourceTypeLabel = (type: string) => type === 'xmlhttprequest' ? 'XHR' : type === 'fetch' ? 'Fetch' : type;
@@ -291,39 +384,37 @@ export default function NetworkLog({ onCreateRule, observeEnabled, observeResour
       );
     }
 
-    const origLines = (orig || '').split('\n');
-    const modLines = (mod || '').split('\n');
-    const origSet = new Set(origLines);
-    const modSet = new Set(modLines);
+    // LCS 逐行比对，缺行补空、两栏严格对齐。原实现用「这行在另一侧存在吗」的集合判断，
+    // 导致重复行改了标不出、行序变化被误判成修改、两栏行数不同时错位。
+    const { left, right, degraded } = sideBySideDiff(orig || '', mod || '');
 
     return (
       <div className="space-y-1">
         <div className="text-xs font-semibold text-gray-500 uppercase flex items-center gap-1"><Icon name="git-compare-arrows" size={14} className="text-gray-400" aria-label="修改前后对比" />{label} <span className="text-red-500">(已修改)</span></div>
         {note}
         <div className="grid grid-cols-2 gap-2">
-          <div className="text-xs p-2 rounded font-mono whitespace-pre-wrap break-all bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800">
+          <div className="text-xs p-2 rounded font-mono bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 overflow-x-auto">
             <div className="text-xs text-gray-400 mb-1">原始</div>
-            {origLines.map((line, i) => {
-              const isRemoved = !modSet.has(line);
-              return (
-                <div key={i} className={isRemoved ? 'bg-red-200 dark:bg-red-800/50 px-0.5 -mx-0.5 rounded' : ''}>
-                  {hl(line, sc, line || ' ')}
-                </div>
-              );
-            })}
+            {left.map((l, i) => (
+              <div key={i} className={l.kind === 'del' ? 'bg-red-200 dark:bg-red-800/50 px-0.5 -mx-0.5 rounded' : l.kind === 'pad' ? 'opacity-30' : ''}>
+                {hl(l.text, sc, l.text || ' ')}
+              </div>
+            ))}
           </div>
-          <div className="text-xs p-2 rounded font-mono whitespace-pre-wrap break-all bg-green-50 dark:bg-green-900/20 border border-green-200 dark:border-green-800">
+          <div className="text-xs p-2 rounded font-mono bg-green-50 dark:bg-green-900/20 border border-green-200 dark:border-green-800 overflow-x-auto">
             <div className="text-xs text-gray-400 mb-1">修改后</div>
-            {modLines.map((line, i) => {
-              const isAdded = !origSet.has(line);
-              return (
-                <div key={i} className={isAdded ? 'bg-green-200 dark:bg-green-800/50 px-0.5 -mx-0.5 rounded' : ''}>
-                  {hl(line, sc, line || ' ')}
-                </div>
-              );
-            })}
+            {right.map((l, i) => (
+              <div key={i} className={l.kind === 'add' ? 'bg-green-200 dark:bg-green-800/50 px-0.5 -mx-0.5 rounded' : l.kind === 'pad' ? 'opacity-30' : ''}>
+                {hl(l.text, sc, l.text || ' ')}
+              </div>
+            ))}
           </div>
         </div>
+        {degraded && (
+          <div className="text-[10px] text-gray-400 leading-relaxed">
+            ⚠ 内容过大（超过 {LCS_CELL_LIMIT.toLocaleString()} 行对），未做逐行对齐，仅并排展示。
+          </div>
+        )}
       </div>
     );
   };
@@ -393,17 +484,59 @@ export default function NetworkLog({ onCreateRule, observeEnabled, observeResour
         <div className="flex gap-2">
           <div className="relative flex-1">
             <input
-              type="text" placeholder="搜索 URL..."
+              type="text" placeholder={searchBody ? '搜索 URL + 请求/响应体...' : '搜索 URL...'}
               value={search} onChange={(e) => setSearch(e.target.value)}
-              className="w-full h-8 box-border pl-8 pr-3 text-xs border border-gray-200 dark:border-gray-600 rounded-md focus:outline-none focus:border-primary-400 focus:ring-1 focus:ring-primary-100 bg-gray-50 dark:bg-slate-900"
+              className="w-full h-8 box-border pl-8 pr-9 text-xs border border-gray-200 dark:border-gray-600 rounded-md focus:outline-none focus:border-primary-400 focus:ring-1 focus:ring-primary-100 bg-gray-50 dark:bg-slate-900"
             />
             <Icon name="search" size={14} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-400" />
+            {/* body 搜索开关：做成输入框右内的后缀，不额外占工具栏宽度 */}
+            <button
+              type="button"
+              onClick={() => setSearchBody(v => !v)}
+              aria-pressed={searchBody}
+              className={`absolute right-1 top-1/2 -translate-y-1/2 h-[22px] px-1.5 rounded font-mono text-[10px] font-semibold border ${searchBody ? 'bg-primary-50 text-primary-600 border-primary-200 dark:bg-primary-900/30 dark:text-primary-400 dark:border-primary-800' : 'border-transparent text-gray-400 hover:bg-gray-200 dark:hover:bg-slate-700'}`}
+              data-tip={searchBody ? '当前也搜索请求/响应体，点击只搜 URL' : '连同请求体 / 响应体一起搜索'}
+              aria-label={searchBody ? '搜索范围：URL 与请求响应体' : '搜索范围：仅 URL'}
+            >{'{ }'}</button>
           </div>
+          {/* 三个筛选下拉：不设固定宽度，由内容撑开（compact 已把 justify-content 改为
+              flex-start，框宽 = 文字 + 箭头 + padding）。选中长值（DELETE）时自动变宽，
+              未选时只有占位文字那么宽，不再有"框很宽但字很少"的空白。 */}
           <Select
-            value={filterMethod} onChange={setFilterMethod}
-            options={[{ value: '', label: '全部' }, ...METHODS.map(m => ({ value: m, label: m }))]}
-            ariaLabel="按方法筛选" className="shrink-0" style={{ width: 82, fontSize: 11 }}
+            value={filterMethod} onChange={setFilterMethod} compact
+            options={[{ value: '', label: '请求' }, ...METHODS.map(m => ({ value: m, label: m }))]}
+            ariaLabel="按请求方法筛选" className="shrink-0"
           />
+          {statusOptions.length > 1 && (
+            <Select
+              value={filterStatus}
+              onChange={(v) => setFilterStatus(v as typeof filterStatus)}
+              compact
+              options={[{ value: '', label: '状态码' }, ...statusOptions.map(o => ({
+                value: o.value,
+                label: o.label,
+                triggerLabel: o.value === 'none' ? '无状态' : o.value,
+              }))]}
+              ariaLabel="按状态码筛选" className="shrink-0"
+            />
+          )}
+          {tabOptions.length > 0 && (
+            <Select
+              value={String(filterTabId)}
+              onChange={(v) => setFilterTabId(v === '' ? '' : Number(v))}
+              compact
+              options={[
+                { value: '', label: '标签页' },
+                ...tabOptions.map(o => ({
+                  value: o.value,
+                  label: o.label,
+                  triggerLabel: o.label.split(' · ')[0].split(' - ')[0].slice(0, 6),
+                })),
+                ...(filterTabMissing ? [{ value: String(filterTabId), label: `标签页 ${filterTabId}（无日志）`, triggerLabel: `#${filterTabId}` }] : []),
+              ]}
+              ariaLabel="按来源标签页筛选" className="shrink-0"
+            />
+          )}
           <button
             onClick={() => {
               const nextOn = !autoRefresh[logScope];
@@ -411,36 +544,33 @@ export default function NetworkLog({ onCreateRule, observeEnabled, observeResour
               // 开→清冻结点恢复实时；关→记录当刻，之后新增的日志在本视图隐藏
               setFreezeAt(prev => ({ ...prev, [logScope]: nextOn ? null : Date.now() }));
             }}
-            className={`shrink-0 h-8 w-8 box-border inline-flex items-center justify-center rounded-md border ${scopeAutoRefresh ? 'bg-primary-50 text-primary-600 border-primary-200 dark:bg-primary-900/30 dark:text-primary-400 dark:border-primary-800' : 'bg-white dark:bg-slate-800 text-gray-500 border-gray-200 dark:border-gray-600'}`}
+            className={`shrink-0 h-7 w-7 box-border inline-flex items-center justify-center rounded-md border ${scopeAutoRefresh ? 'bg-primary-50 text-primary-600 border-primary-200 dark:bg-primary-900/30 dark:text-primary-400 dark:border-primary-800' : 'bg-white dark:bg-slate-800 text-gray-500 border-gray-200 dark:border-gray-600'}`}
             aria-label={scopeAutoRefresh ? '暂停自动刷新' : '开启自动刷新'}
             data-tip={scopeAutoRefresh ? '暂停自动刷新' : '开启自动刷新'}
           >
-            <Icon name="refresh-cw" size={16} />
+            <Icon name="refresh-cw" size={14} />
           </button>
           {logScope === 'observed' && <button
             onClick={() => onObserveChange(!observeEnabled, observeResourceTypes)}
-            className={`shrink-0 h-8 w-8 box-border inline-flex items-center justify-center rounded-md border ${observeEnabled ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-900/30 dark:text-emerald-300 dark:border-emerald-800' : 'bg-white dark:bg-slate-800 text-gray-500 border-gray-200 dark:border-gray-600'}`}
+            className={`shrink-0 h-7 w-7 box-border inline-flex items-center justify-center rounded-md border ${observeEnabled ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-900/30 dark:text-emerald-300 dark:border-emerald-800' : 'bg-white dark:bg-slate-800 text-gray-500 border-gray-200 dark:border-gray-600'}`}
             aria-label={observeEnabled ? '停止观察未命中规则的请求' : '开始观察未命中规则的请求'}
             data-tip={observeEnabled ? '停止观察' : '开始观察'}
           >
-            <Icon name={observeEnabled ? 'eye' : 'eye-off'} size={16} />
+            <Icon name={observeEnabled ? 'eye' : 'eye-off'} size={14} />
           </button>}
-          {logScope === 'observed' && <button onClick={() => setShowObserveOptions(v => !v)} className={`shrink-0 h-8 w-8 box-border inline-flex items-center justify-center rounded-md border ${showObserveOptions ? 'bg-primary-50 text-primary-600 border-primary-200 dark:bg-primary-900/30 dark:text-primary-400 dark:border-primary-800' : 'bg-white dark:bg-slate-800 text-gray-500 border-gray-200 dark:border-gray-600'}`} aria-label="观察类型" data-tip="观察类型">
-            <Icon name="list-filter" size={16} />
-          </button>}
+          {logScope === 'observed' && (
+            <MultiSelect
+              values={new Set(observeResourceTypes)}
+              options={RESOURCE_TYPES.map(t => ({ value: t.id, label: t.label }))}
+              onChange={(next) => onObserveChange(observeEnabled, [...next])}
+              renderTrigger={() => <Icon name="list-filter" size={14} />}
+              iconOnly
+              active={showObserveOptions}
+              tip="抓取类型（观察模式记录哪些资源）"
+              triggerClassName={`shrink-0 h-7 w-7 box-border inline-flex items-center justify-center rounded-md border ${showObserveOptions ? 'bg-primary-50 text-primary-600 border-primary-200 dark:bg-primary-900/30 dark:text-primary-400 dark:border-primary-800' : 'bg-white dark:bg-slate-800 text-gray-500 border-gray-200 dark:border-gray-600'}`}
+            />
+          )}
         </div>
-        {logScope === 'observed' && showObserveOptions && (
-          <div className="absolute z-20 mt-1 right-3 flex flex-wrap items-center gap-x-3 gap-y-1 p-2 text-xs text-gray-500 dark:text-slate-400 bg-white dark:bg-slate-800 border border-gray-200 dark:border-slate-600 rounded-md shadow-lg max-w-[calc(100%-24px)]">
-            <span className="font-medium">观察类型</span>
-            {([['fetch', 'Fetch'], ['xmlhttprequest', 'XHR'], ['document', 'Document'], ['script', 'Script'], ['stylesheet', 'Stylesheet'], ['image', 'Image'], ['font', 'Font'], ['media', 'Media'], ['other', 'Other']] as const).map(([type, label]) => (
-              <label key={type} className="inline-flex items-center gap-1 cursor-pointer">
-                <input type="checkbox" checked={observeResourceTypes.includes(type)} onChange={e => onObserveChange(observeEnabled, e.target.checked ? [...new Set([...observeResourceTypes, type])] : observeResourceTypes.filter(x => x !== type))} />
-                {label}
-              </label>
-            ))}
-            <span className="text-gray-400">默认 Fetch/XHR；其他类型将在对应捕获能力启用后生效</span>
-          </div>
-        )}
       </div>
 
       {logScope === 'observed' && showResourceType && resourceTypes.length > 0 && (
@@ -503,6 +633,19 @@ export default function NetworkLog({ onCreateRule, observeEnabled, observeResour
                     {/* Line 2: 标签 + 状态 + 行内操作 */}
                     <div className="flex items-center gap-1.5 mt-1.5 pl-[22px]">
                       <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+                        {/* 来源标签页：只在「全部标签页」时显示（已按某页筛过时是冗余信息）。
+                            点击即切到该标签页筛选——多系统并行调试时最省事。 */}
+                        {filterTabId === '' && log.tabId !== undefined && (
+                          <button
+                            className="tag tag-gray max-w-[150px] inline-flex items-center gap-1 hover:bg-gray-200 dark:hover:bg-slate-700"
+                            title={`仅看来自「${log.tabTitle || `标签页 ${log.tabId}`}」的日志`}
+                            aria-label={`按来源标签页筛选：${log.tabTitle || `标签页 ${log.tabId}`}`}
+                            onClick={(e) => { e.stopPropagation(); setFilterTabId(log.tabId!); }}
+                          >
+                            <Icon name="maximize-2" size={10} className="shrink-0 opacity-60" />
+                            <span className="truncate">{log.tabTitle || `标签页 ${log.tabId}`}</span>
+                          </button>
+                        )}
                         {logScope === 'observed' && showResourceType && log.resourceType && <span className="tag tag-gray">{log.resourceType === 'xmlhttprequest' ? 'XHR' : log.resourceType}</span>}
                         {log.cancelled && <span className="tag tag-red">请求已取消</span>}
                         {log.delayed && <span className="tag tag-amber">延迟{log.delayMs}ms</span>}
@@ -548,9 +691,11 @@ export default function NetworkLog({ onCreateRule, observeEnabled, observeResour
                     </div>
                   )}
 
-                  {/* Detail panel */}
+                  {/* Detail panel：缩进 + 左侧 accent 竖线表达「属于上面那行摘要」。
+                      原 ml-5.5 是死类名（Tailwind 默认 spacing 只到 3.5，不生成 CSS），
+                      等于详情与摘要行左对齐、没有视觉层级。 */}
                   {isExpanded && (
-                    <div ref={detailRef} className="px-3 pb-3 space-y-3 ml-5.5">
+                    <div ref={detailRef} className="pr-3 pb-3 pl-3 ml-[22px] mr-3 space-y-3 border-l-2" style={{ borderLeftColor: 'var(--accent)' }}>
                       {/* 搜索关键字 + 定位 */}
                       <div className="flex items-center gap-2">
                         {bodySearchOpen ? (
@@ -573,12 +718,23 @@ export default function NetworkLog({ onCreateRule, observeEnabled, observeResour
                         )}
                       </div>
 
-                      {/* Rules matched */}
-                      <div className="flex gap-1.5 flex-wrap">
-                        {log.ruleNames.map((name, i) => (
-                          <span key={i} className="tag tag-blue">{name}</span>
-                        ))}
-                      </div>
+                      {/* 命中的规则：可点击直接打开编辑器（ruleIds[i] 与 ruleNames[i] 一一对应）。
+                          规则已删除时 ruleIds 仍在日志里，点击由 App 提示「已删除」，不会跳空页。 */}
+                      {log.ruleNames.length > 0 && (
+                        <div className="flex gap-1.5 flex-wrap">
+                          {log.ruleNames.map((name, i) => {
+                            const ruleId = log.ruleIds?.[i];
+                            return ruleId && onOpenRule ? (
+                              <button
+                                key={ruleId}
+                                className="tag tag-blue hover:brightness-95 cursor-pointer"
+                                title="点击查看/编辑该规则"
+                                onClick={(e) => { e.stopPropagation(); onOpenRule(ruleId); }}
+                              >{name}</button>
+                            ) : <span key={i} className="tag tag-blue">{name}</span>;
+                          })}
+                        </div>
+                      )}
 
                       {/* Sign / diagnostic warnings */}
                       {log.warnings && log.warnings.length > 0 && (
@@ -592,13 +748,8 @@ export default function NetworkLog({ onCreateRule, observeEnabled, observeResour
                         </div>
                       )}
 
-                      {/* Request diff */}
-                      {renderDiff(
-                        '请求',
-                        `${log.method} ${log.url}\n${formatHeaders(log.originalRequest.headers)}${log.originalRequest.body ? '\n\n' + log.originalRequest.body : ''}`,
-                        `${log.method} ${log.modifiedRequest.url}\n${formatHeaders(log.modifiedRequest.headers)}${log.modifiedRequest.body ? '\n\n' + log.modifiedRequest.body : ''}`,
-                        sc
-                      )}
+                      {/* Request diff —— 与响应共用 reqStrings，保证 body 展开口径一致 */}
+                      {(() => { const rq = reqStrings(log); return renderDiff('请求', rq.orig, rq.mod, sc); })()}
 
                       {/* 响应：有改写时做前后 diff；仅改请求（或纯观察）时也要展示接口实际响应 */}
                       {log.originalResponse && (() => {
@@ -636,9 +787,27 @@ export default function NetworkLog({ onCreateRule, observeEnabled, observeResour
         document.body,
       )}
 
-      {/* Bottom bar */}
+      {/* Bottom bar：条数 + 有筛选时的「重置筛选」；右侧保持原有显示开关与清空按钮 */}
       <div className="flex items-center justify-between px-3 py-2 border-t border-gray-100 dark:border-slate-700 bg-gray-50 dark:bg-slate-900 shrink-0">
-        <span className="text-xs text-gray-400">{filtered.length} 条记录</span>
+        <div className="flex items-center gap-2 min-w-0 text-xs text-gray-400">
+          <span className="shrink-0">
+            {activeFilterCount > 0
+              ? <><span className="text-gray-600 dark:text-slate-300 font-medium">{filtered.length}</span> / {scopedLogs.length} 条</>
+              : <>{filtered.length} 条记录</>}
+          </span>
+          {activeFilterCount > 0 && (
+            <button
+              onClick={resetFilters}
+              className="shrink-0 hover:opacity-75"
+              style={{ color: 'var(--accent-fg)', textDecoration: 'underline', textUnderlineOffset: 2 }}
+            >重置筛选</button>
+          )}
+          {anyBodyTruncated && (
+            <span className="shrink-0 text-amber-600 dark:text-amber-400" title={`单条 body 超过 ${BODY_SEARCH_MAX_CHARS / 1024}KB 时只搜索前 ${BODY_SEARCH_MAX_CHARS / 1024}KB`}>
+              · 部分超大 body 未搜索
+            </span>
+          )}
+        </div>
         <div className="flex items-center gap-1.5">
           {logScope === 'observed' && <button onClick={() => { setShowResourceType(v => { const next = !v; chrome.storage.local.set({ showNetworkResourceType: next }); if (!next) setFilterResourceType(''); return next; }); }} className={`btn-ghost p-1 ${showResourceType ? 'text-primary-600 bg-primary-50 dark:bg-primary-900/30' : ''}`} data-tip={showResourceType ? '隐藏请求类型' : '显示请求类型'} aria-label={showResourceType ? '隐藏请求类型与筛选' : '显示请求类型与筛选'}>
             <Icon name="tag" size={16} />
@@ -681,20 +850,24 @@ function reconcileRespTransportHeaders(
   return { headers: out, reconciled };
 }
 
-// 请求/响应文本串构造（渲染与搜索计数共用同一来源，避免漂移）
-function reqStrings(log: InterceptedRequest) {
+// formatBody=false 用于「复制全部信息」：粘出去是要复现的，必须与真实字节一致。
+function reqStrings(log: InterceptedRequest, formatBody = true) {
+  const body = (s: string | undefined) => (formatBody ? formatJsonForDisplay(s).text : (s ?? ''));
+  const ob = body(log.originalRequest.body);
+  const mb = body(log.modifiedRequest.body);
   return {
-    orig: `${log.method} ${log.url}\n${formatHeaders(log.originalRequest.headers)}${log.originalRequest.body ? '\n\n' + log.originalRequest.body : ''}`,
-    mod: `${log.method} ${log.modifiedRequest.url}\n${formatHeaders(log.modifiedRequest.headers)}${log.modifiedRequest.body ? '\n\n' + log.modifiedRequest.body : ''}`,
+    orig: `${log.method} ${log.url}\n${formatHeaders(log.originalRequest.headers)}${ob ? '\n\n' + ob : ''}`,
+    mod: `${log.method} ${log.modifiedRequest.url}\n${formatHeaders(log.modifiedRequest.headers)}${mb ? '\n\n' + mb : ''}`,
   };
 }
-function respStrings(log: InterceptedRequest) {
+function respStrings(log: InterceptedRequest, formatBody = true) {
   const modHeaders = log.originalResponse && log.modifiedResponse
     ? reconcileRespTransportHeaders(log.originalResponse.headers, log.modifiedResponse.headers).headers
     : log.modifiedResponse?.headers;
+  const body = (s: string | undefined) => (formatBody ? formatJsonForDisplay(s).text : (s ?? ''));
   return {
-    orig: log.originalResponse ? `${log.originalResponse.status} ${log.originalResponse.statusText}\n${formatHeaders(log.originalResponse.headers)}\n\n${log.originalResponse.body || ''}` : null,
-    mod: log.modifiedResponse ? `${log.modifiedResponse.status} ${log.modifiedResponse.statusText}\n${formatHeaders(modHeaders as Record<string, string>)}\n\n${log.modifiedResponse.body || ''}` : null,
+    orig: log.originalResponse ? `${log.originalResponse.status} ${log.originalResponse.statusText}\n${formatHeaders(log.originalResponse.headers)}\n\n${body(log.originalResponse.body)}` : null,
+    mod: log.modifiedResponse ? `${log.modifiedResponse.status} ${log.modifiedResponse.statusText}\n${formatHeaders(modHeaders as Record<string, string>)}\n\n${body(log.modifiedResponse.body)}` : null,
   };
 }
 // 展开详情内按 DOM 渲染顺序枚举可搜索文本段（changed diff 按行拆分，其余整段），供全局命中计数

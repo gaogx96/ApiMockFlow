@@ -13,6 +13,8 @@ import Icon from './Icon';
 export interface SelectOption {
   value: string;
   label: React.ReactNode;
+  /** 可选：仅用于触发器的显示文案（选项里仍显示 label）。用于「选项带计数、按钮只显示值」的场景。 */
+  triggerLabel?: string;
 }
 
 interface SelectProps {
@@ -27,11 +29,13 @@ interface SelectProps {
   invalid?: boolean;
   ariaLabel?: string;
   placeholder?: string;
+  /** 紧凑尺寸：日志页工具栏的筛选下拉用，节省横向空间 */
+  compact?: boolean;
 }
 
 export default function Select({
   value, onChange, options, variant = 'box',
-  className = '', style, disabled, invalid, ariaLabel, placeholder,
+  className = '', style, disabled, invalid, ariaLabel, placeholder, compact,
 }: SelectProps) {
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(0);
@@ -51,7 +55,15 @@ export default function Select({
     const vh = window.innerHeight;
     let top = r.bottom + 4;
     if (mh && top + mh > vh - 8) top = Math.max(8, r.top - mh - 4);
-    setPos({ left: r.left, top, minWidth: r.width });
+
+    // 水平同样要防右溢：菜单宽度至少等于触发器，右边缘的筛选框（如「标签页」）
+    // 左对齐会超出视口；此时改为右对齐触发器右缘。
+    const minWidth = r.width;
+    let left = r.left;
+    if (left + minWidth > window.innerWidth - 8) {
+      left = Math.max(8, r.right - minWidth);
+    }
+    setPos({ left, top, minWidth });
   }, []);
 
   const openMenu = () => {
@@ -131,13 +143,13 @@ export default function Select({
         aria-label={ariaLabel}
         disabled={disabled}
         data-open={open || undefined}
-        className={`select-trigger ${variant === 'plain' ? 'plain' : ''} ${invalid ? 'invalid' : ''} ${className}`}
+        className={`select-trigger ${compact ? 'compact' : ''} ${variant === 'plain' ? 'plain' : ''} ${invalid ? 'invalid' : ''} ${className}`}
         style={style}
         onClick={() => (open ? setOpen(false) : openMenu())}
         onKeyDown={onTriggerKey}
       >
-        <span className="select-value">{selected?.label ?? placeholder ?? ''}</span>
-        <Icon name="chevron-down" size={14} className="select-chev" />
+        <span className="select-value">{selected ? (selected.triggerLabel ?? selected.label) : (placeholder ?? '')}</span>
+        <Icon name="chevron-down" size={compact ? 10 : 14} className="select-chev" />
       </button>
 
       {open && pos && createPortal(
