@@ -2,7 +2,7 @@
 
 Chrome 浏览器扩展 — API 请求拦截、Mock 数据注入、接口调试一体化工具。
 
-> 当前版本 **v1.8.5** · [下载最新 Release](https://github.com/gaogx96/ApiMockFlow/releases/latest)
+> 当前版本 **v1.8.6** · [下载最新 Release](https://github.com/gaogx96/ApiMockFlow/releases/latest)
 
 ---
 
@@ -24,9 +24,18 @@ Chrome 浏览器扩展 — API 请求拦截、Mock 数据注入、接口调试�
 
 **拦截日志**
 - 实时显示被拦截的请求
-- 原始 vs 修改后请求/响应对比
-- 一键从日志创建规则
+- 原始 vs 修改后请求/响应对比（按行 LCS 比对，两栏严格对齐；JSON body 自动展开缩进，才看得出改了哪个字段）
+- 一键从日志创建规则；详情里的规则名可点击直接打开编辑器
+- 按方法 / 状态码 / 来源标签页 / 资源类型筛选，搜索可连带请求体与响应体
 - 签名风险诊断：请求体被改写但带有基于 body 的签名头（且未用 injectScript 重算）时，标记 ⚠ 并提示服务端校验可能失败（常表现为 401 跳登录）
+
+**DevTools 面板**
+- 在 Chrome DevTools 里注册独立面板（`ApiMockFlow` 页签），三个子页签：
+  - **请求**：默认只显示当前被检查标签页的请求，行内 hover 出「＋ Mock」「→ API」；支持搜索与方法/状态码筛选
+  - **API 测试（简易）**：把选中请求的 URL / 方法 / 头 / 体带过来，改完直接发；不做多 Tab/历史/保存（那些回弹窗）
+  - **规则（简易）**：列全部规则、搜索、开关、删除；新建走「从请求创建」，与弹窗共用同一份存储
+- 创建 Mock 时自动预填：匹配方式「URL 包含」、值为去掉 query 的 path，内容取原响应体或请求体
+- 需要宽屏和完整上下文时用面板；只是开关拦截、快速看一眼时用弹窗
 
 **API 测试器**
 - 多 Tab 请求界面
@@ -85,28 +94,39 @@ interceptor.js（主世界注入，预编译正则索引匹配）
 ```
 src/
 ├── background/index.ts      # Service Worker：规则引擎、消息处理、API 代理
+├── background/logStore.ts    # 拦截日志的 IndexedDB 后端（追加/淘汰/增量读取）
 ├── content/index.ts          # Content Script：状态同步、Badge、脚本注入
+├── engine/engine.ts          # 匹配/改写引擎（运行时层与单测共用的单一实现）
+├── interceptor/index.js      # 运行时层：fetch/XHR 猴补丁、消息桥（构建为 interceptor.js）
+├── devtools/                 # Chrome DevTools 面板
+│   ├── devtools.ts           # 注册面板（路径相对扩展根）
+│   ├── entry.tsx             # 面板挂载入口
+│   ├── DevToolsPanel.tsx     # 三页签外壳 + 请求列表
+│   ├── MockDialog.tsx        # 从请求创建 Mock 规则
+│   ├── ApiTester.tsx         # 简易 API 测试器
+│   └── RulesPanel.tsx        # 简易规则列表
 ├── popup/
 │   ├── App.tsx               # 主布局（顶部 Tab 导航、主题切换、独立窗口入口）
 │   ├── ErrorBoundary.tsx     # 渲染错误兜底
 │   ├── compositor.ts         # 弹窗合成器“推迟呈现”节流绕过
-│   ├── components/           # 共享 UI 组件（Icon/Select/TabStrip/SearchBar/KeyValueEditor/Tooltip）
+│   ├── components/           # 共享 UI 组件（Icon/Select/MultiSelect/TabStrip/SearchBar/KeyValueEditor/Tooltip）
 │   └── pages/
 │       ├── RuleList.tsx      # 规则列表（搜索防抖、分组筛选）
 │       ├── RuleEditor.tsx    # 规则编辑器（全屏模式支持）
 │       ├── ApiTester.tsx     # API 测试器（多 Tab、JSON 高亮）
-│       └── NetworkLog.tsx    # 拦截日志（diff 对比）
+│       └── NetworkLog.tsx    # 拦截日志（LCS diff、多维筛选）
 ├── shared/
 │   ├── types.ts              # 类型定义
+│   ├── log-view.ts           # 日志派生判定（状态码分段/观察归类/资源类型/标签页归属）
+│   ├── http-headers.ts       # 请求头文本互转 + 托管头剔除
+│   ├── diff.ts               # 行级 LCS diff
+│   ├── json-format.ts        # JSON 格式化/修复/压缩、展示用展开
+│   ├── ime.ts                # 输入法安全的 Enter 判定
+│   ├── domain-filter.ts      # 认证抓取白名单的域名校验
 │   ├── toast.ts              # Toast/Confirm 通知
 │   ├── import-parser.ts      # cURL/HTTPie/OpenAPI/HAR 解析
 │   └── constants.ts          # 常量
-├── __tests__/
-│   ├── engine.ts             # 匹配引擎（可测试模块）
-│   ├── engine.test.ts        # 引擎/规则匹配、injectScript 排序与签名告警单测
-│   ├── import-parser.test.ts # cURL/HTTPie/OpenAPI/HAR 解析单测
-│   ├── json-format.test.ts   # JSON 格式化/修复/压缩单测
-│   └── jwt.test.ts           # JWT 解析单测
+├── __tests__/                # 单测（14 个文件，284 用例）
 └── styles/global.css         # 全局样式 + 石墨薄雾 亮/暗双主题
 ```
 
@@ -123,6 +143,26 @@ src/
 ---
 
 ## 更新日志
+
+### v1.8.6
+- **新增 DevTools 面板**。在 Chrome 开发者工具里注册 `ApiMockFlow` 页签，三个子页签：
+  - **请求**：默认只显示**当前被检查标签页**的请求（`inspectedWindow.tabId`）——这是弹窗做不到的，它不知道自己对应哪个页面的 DevTools。搜索、按方法/状态码筛选，行内 hover 出「＋ Mock」「→ API」
+  - **API 测试（简易）**：把选中请求的 URL / 方法 / 头 / 体带过来，改完直接发，JSON 响应自动格式化（可切回原始字节）。不做多 Tab/历史/保存/cURL 导入——那些回弹窗
+  - **规则（简易）**：列全部规则、搜索、开关、删除；与弹窗共用同一份存储，两边即时同步
+- **Mock 创建预填**。匹配方式默认「URL 包含」、值是去掉 query 的 path（分页/时间戳变化不该失配），内容取原响应体或请求体；可一键 JSON 格式化。点「＋ Mock」**不会**顺带把请求填进 API 测试页
+- **日志页大改**
+  - 状态码从第二行标签堆移到第一行固定列，扫描报错时视线只走一列
+  - diff 改为 LCS 逐行比对 + 缺行补空，两栏严格对齐。原实现按「这行在另一侧存在吗」的集合判断，导致重复行改了标不出、行序变化被误判成修改、行数不同时错位
+  - 请求/响应 body 先展开成缩进 JSON 再比对——压缩成一行的响应此前只会整块全红/全绿
+  - 新增状态下拉（只列当前视图出现过的分段）与标签页下拉；行内标签页徽标点击即筛选
+  - 类型筛选改为多选，枚举与「抓取类型」共用同一份定义
+  - 搜索支持连带请求体/响应体（单条 256KB 上限，超限在底部提示）
+  - 日志条目新增 `tabId` / `tabTitle`，由 background 从 `sender.tab` 侧补写（**不接受 payload 自报**，防页面伪造嫁祸）
+  - 新增 `LOG_GET_SINCE` 增量拉取：按 seq 只取新增，一致性校验失败时回退全量
+- **共享逻辑抽取**。`shared/log-view.ts`（状态码分段、观察/规则归类、资源类型、标签页归属）与 `shared/http-headers.ts`（请求头文本互转 + 浏览器托管头剔除）此前在弹窗日志页、App 角标计数、DevTools 面板三处各写一份。尤其 `isObservedLog`：角标与列表口径一旦漂移，就会出现「列表空、角标还在涨」
+- **构建守卫**。新增两条构建期断言：每个 HTML 必须真的引用自己的脚本；manifest 引用的页面文件必须存在。面板开发中踩到过「多个 HTML 入口撞名成 index、后一个覆盖前一个，面板代码整个丢失且构建不报错」——这类静默失败必须炸在构建期
+- 修复：面板的 tabId 用 `useRef` 导致 UI 不重渲染、筛选依赖不到；表格 `table-layout:fixed`，超长 URL 不再撑宽表格把操作按钮挤出视口
+- 新增 `log-view` / `http-headers` 单测，共 284 用例；`interceptor.js` 仍为 51.51 kB，运行时层未改动
 
 ### v1.8.5
 - **修复中文输入法下按 Enter 误触发操作**（8 处）。用拼音/日文/韩文输入时，「按 Enter 选候选词」的 keydown 同样满足 `key === 'Enter'`，被当成提交：分组名 / 标签名被截断成拼音前缀、搜索框一按回车就跳走、**URL 栏选词那一下直接把请求发出去**。新增 `shared/ime.ts` 的 `isImeComposing()`，判据同时看 `isComposing` 与 `keyCode === 229`——只留前者在 Safari 上挡不住（WebKit bug 165004 会让 `compositionend` 先于确认用的 keydown 派发，此时 `isComposing` 已被重置）。按钮/下拉等非文本控件不受影响，保持原样

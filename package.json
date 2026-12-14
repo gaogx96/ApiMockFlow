@@ -1,6 +1,6 @@
 {
   "name": "apimockflow",
-  "version": "1.8.5",
+  "version": "1.8.6",
   "description": "ApiMockFlow - API 拦截、Mock 与测试浏览器插件",
   "type": "module",
   "scripts": {
