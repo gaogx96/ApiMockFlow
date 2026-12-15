@@ -29,7 +29,7 @@ export interface TabData {
   error: string;
   loading: boolean;
   autoRefreshCookie: boolean;
-  activeSubTab: 'headers' | 'body' | 'response' | 'history' | 'saved';
+  activeSubTab: 'headers' | 'body' | 'response' | 'history' | 'saved' | 'projects';
   autoSend?: boolean;
   queryParams: { enabled: boolean; key: string; value: string }[];
 }

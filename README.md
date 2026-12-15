@@ -2,7 +2,7 @@
 
 Chrome 浏览器扩展 — API 请求拦截、Mock 数据注入、接口调试一体化工具。
 
-> 当前版本 **v1.8.6** · [下载最新 Release](https://github.com/gaogx96/ApiMockFlow/releases/latest)
+> 当前版本 **v1.8.7** · [下载最新 Release](https://github.com/gaogx96/ApiMockFlow/releases/latest)
 
 ---
 
@@ -47,6 +47,18 @@ Chrome 浏览器扩展 — API 请求拦截、Mock 数据注入、接口调试�
 - 请求历史与已保存请求，支持一键复制 cURL（脱敏/完整两种模式）
 - 请求失败也会记录到历史，方便排查
 - 响应 JSON 语法高亮
+
+**接口项目（项目子页签）**
+- 把若干条日志里的请求快照按顺序组织成项目，用于导出给 Postman / ApiFox / Claude Code 生成自动化脚本
+- **从日志添加**：XHR/fetch 请求多选，按时间升序加入步骤；重复接口自动去重
+- **步骤详情**：点步骤行展开，查看请求头 / 请求体 / 响应样例
+- **导出前脱敏预选**：列出全部候选敏感字段（键名模式 + 值形态兜底，三层判定），
+  数组里同一字段折叠成一行（`ossTemplateId ×6`）；勾选的替换成 `{{占位符}}`，不勾的按原文导出；
+  方案前缀保留（`Bearer {{authorization}}`）
+- **三种导出产物**：`.postman.json`（Collection v2.1，Postman/ApiFox 可直接导入）、
+  `.md`（请求 + 响应样例 + 变量说明，给 AI / 人看）、`.raw.json`（导回用，含步骤 id 与元数据）
+- **导入**：支持 `.raw.json`（按项目 id 合并）与 Postman Collection v2.1（按项目名合并）；
+  导回时用本地项目的真实值**还原占位符**，脱敏导出不会把本地 token 弄丢
 
 **其他**
 - 石墨薄雾主题：亮 / 暗双主题，一键切换
@@ -114,6 +126,7 @@ src/
 │       ├── RuleList.tsx      # 规则列表（搜索防抖、分组筛选）
 │       ├── RuleEditor.tsx    # 规则编辑器（全屏模式支持）
 │       ├── ApiTester.tsx     # API 测试器（多 Tab、JSON 高亮）
+│       ├── ProjectsPanel.tsx # 接口项目（从日志添加/步骤详情/导入/导出）
 │       └── NetworkLog.tsx    # 拦截日志（LCS diff、多维筛选）
 ├── shared/
 │   ├── types.ts              # 类型定义
@@ -123,10 +136,14 @@ src/
 │   ├── json-format.ts        # JSON 格式化/修复/压缩、展示用展开
 │   ├── ime.ts                # 输入法安全的 Enter 判定
 │   ├── domain-filter.ts      # 认证抓取白名单的域名校验
+│   ├── project-types.ts      # 接口项目类型（项目/步骤/从日志生成快照）
+│   ├── sanitize.ts           # 导出脱敏（扫描候选 / 按选择替换 / 占位符还原映射）
+│   ├── project-export.ts     # 导出 Postman v2.1 / Markdown / raw.json
+│   ├── project-import.ts     # 导入 raw.json / Postman 集合 + 还原本地真实值
 │   ├── toast.ts              # Toast/Confirm 通知
 │   ├── import-parser.ts      # cURL/HTTPie/OpenAPI/HAR 解析
 │   └── constants.ts          # 常量
-├── __tests__/                # 单测（14 个文件，284 用例）
+├── __tests__/                # 单测（18 个文件，342 用例）
 └── styles/global.css         # 全局样式 + 石墨薄雾 亮/暗双主题
 ```
 
@@ -137,12 +154,25 @@ src/
 - SSRF 防护：API 测试器拦截 IPv4/IPv6 私有地址
 - 安全 Header 保护：CSP、HSTS、Set-Cookie 等不可被规则移除
 - 导入校验：规则数量限制、字段校验、injectScript 自动剥离
+- 项目导出脱敏：敏感字段（认证头/Cookie/键名匹配/值形态兜底）替换为 `{{占位符}}`，导出前用户可逐项勾选；真实值留在本地，导回时按本地项目还原
 - 响应体口径：拦截日志单条 body 完整保留（10MB 上限），单条日志投递上限 16MB、日志总量 32MB（500 条或 32MB 任一超限即从最旧整条淘汰，绝不截断单条 body）；API 测试响应展示 100KB 截断，已保存请求的响应持久化 2MB 上限（超限只存截断标记）
 - 生产构建：主包 esbuild 压缩、sourcemap 关闭、console 已清理；`interceptor.js` 为独立构建，刻意保留未压缩（`minify: false`），以便与冻结基准 `interceptor.golden.js` 逐行 diff
 
 ---
 
 ## 更新日志
+
+### v1.8.7
+- **新增「接口项目」**（弹窗 → 测试 → 项目子页签）。把若干条日志里的请求快照按顺序组织成项目，用于导出给 Postman / ApiFox / Claude Code 生成自动化脚本：
+  - **从日志添加**：从 XHR/fetch 请求多选，按时间升序加入；重复接口自动去重
+  - **步骤详情**：点步骤行展开查看请求头 / 请求体 / 响应样例
+  - **导出前脱敏预选**：列出全部候选敏感字段，**默认全选**，可逐项取消；数组里同一字段折叠成一行（`ossTemplateId ×6`）。勾选的替换成 `{{占位符}}`，不勾的按原文导出
+  - **三种导出产物**：`.postman.json`（Collection v2.1）、`.md`（给 AI / 人）、`.raw.json`（导回用）
+  - **导入**：支持 `.raw.json`（按项目 id 合并）和 Postman Collection v2.1（按项目名合并）；
+    导回时用本地项目的真实值**还原占位符**——脱敏导出不会把本地 token 弄丢
+- **脱敏三层判定**：头部精确名单（`authorization` / `cookie` 等）、键名模式（`token` / `secret` / `password` / `sign` 等，大小写不敏感）、值形态兜底（JWT / 长 hex / 长 base64）。方案前缀保留（`Bearer {{authorization}}`），否则导回后拼出来是裸 token 会 401
+- **修复**：项目列表页的导出按钮点了没反应（导出对话框只在项目详情分支渲染，列表分支漏了）；删除项目/步骤卡顿（存储写入 await 阻塞了状态更新，改为状态先落地、写入串行放后台；并补上 `kickCompositorPresent` 防止弹窗延迟上屏）
+- 新增 `sanitize` / `project-export` / `project-import` 相关单测，共 **342** 用例；`interceptor.js` 仍为 51.51 kB，运行时层未改动
 
 ### v1.8.6
 - **新增 DevTools 面板**。在 Chrome 开发者工具里注册 `ApiMockFlow` 页签，三个子页签：

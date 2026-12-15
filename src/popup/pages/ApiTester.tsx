@@ -25,6 +25,7 @@ import {
   formatJson, highlightJson, shellQuote, requestToCurl, getDiagnostic, formatSize, copyToClipboard,
 } from './ApiTester.helpers';
 import { Diagnostic } from './ApiTester.parts';
+import ProjectsPanel from './ProjectsPanel';
 
 // 标签持久化（UI 专用存储键）：草稿 + 响应。上限 MAX_PERSIST_RESP 与相关序列化逻辑见 helpers。
 const TABS_KEY = 'apiTesterTabs';
@@ -1023,6 +1024,7 @@ export default function ApiTester({ onCreateRule, prefillRequest, prefillName, o
     { key: 'response', label: '响应', badge: tab.response ? String(tab.response.status) : '' },
     { key: 'history', label: '历史' },
     { key: 'saved', label: '已保存' },
+    { key: 'projects', label: '项目' },
   ];
 
   return (
@@ -1599,6 +1601,10 @@ export default function ApiTester({ onCreateRule, prefillRequest, prefillName, o
               <div className="text-center text-gray-400 text-xs py-6" style={{ fontSize: 11 }}>发送中...</div>
             )}
           </div>
+        )}
+
+        {tab.activeSubTab === 'projects' && (
+          <ProjectsPanel />
         )}
 
         {tab.activeSubTab === 'history' && (
